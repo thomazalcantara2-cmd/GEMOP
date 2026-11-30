@@ -20,6 +20,7 @@
     base: [],
     secretarias: {},    // código do centro de custo -> nome da secretaria
     selecionados: [],   // servidores da portaria, na ordem escolhida
+    desconsiderar: {},  // decênios que o usuário tirou da conta no quadro da licença prêmio: { matrícula: ['2004/2014'] }
     valores: {},        // campos comuns, por tipo de portaria: { idDoCampo: texto }
     escolhaSecretaria: {}, // matrícula -> 'municipal' | 'trabalho'
     sei: [],            // processos do SEI lidos (um cartão cada)
@@ -531,13 +532,17 @@
       if (!ehLP || !s.admissao) { el.hidden = true; el.innerHTML = ''; return; }
       var i_ = estado.indice, carregando = i_ && i_.carregarAfastamentos && !estado.afastIdx;
       if (carregando) { el.hidden = false; el.innerHTML = '<b>Licença prêmio</b><p class="sit-nota">Lendo a aba AFASTAMENTO para calcular os decênios…</p>'; return; }
-      var sit = A.situacao(estado.afastIdx ? (estado.afastIdx[s.matricula] || []) : [], s.admissao, dataDoc);
+      var ignorados = estado.desconsiderar[s.matricula] || [];
+      var sit = A.situacao(estado.afastIdx ? (estado.afastIdx[s.matricula] || []) : [], s.admissao, dataDoc, ignorados);
       if (!sit) { el.hidden = true; return; }
       var semAba = !estado.afastIdx;
       var linhas = sit.decenios.map(function (d) {
-        var estadoTxt = !d.completo ? 'completa em ' + D.dataBR(d.fim) : (d.saldoMeses === 0 ? 'esgotado' : 'com saldo');
-        return '<tr class="' + (!d.completo ? 'futuro' : d.saldoMeses === 0 ? 'esgotado' : 'saldo') + '"><td>' + esc(d.texto) + '</td><td>' + esc(estadoTxt) + '</td><td>' +
-          (d.completo ? d.gozouMeses + (d.gozouMeses === 1 ? ' mês' : ' meses') : '—') + '</td><td>' + (d.completo ? d.saldoMeses + (d.saldoMeses === 1 ? ' mês' : ' meses') : '—') + '</td></tr>';
+        var estadoTxt = !d.completo ? 'completa em ' + D.dataBR(d.fim) : d.desconsiderado ? 'desconsiderado' : (d.saldoMeses === 0 ? 'esgotado' : 'com saldo');
+        var acoes = !d.completo ? '' :
+          '<label class="sit-ign" title="Tira este decênio da conta (por exemplo, se a Ficha Funcional diz que já foi gozado)"><input type="checkbox" data-ignorar="' + esc(d.texto) + '" data-mat="' + esc(s.matricula) + '"' + (d.desconsiderado ? ' checked' : '') + '> desconsiderar</label>' +
+          (d.desconsiderado ? '' : ' <button type="button" class="mini" data-usar-decenio="' + esc(d.texto) + '" data-i="' + i + '">Usar</button>');
+        return '<tr class="' + (!d.completo ? 'futuro' : d.desconsiderado ? 'desconsiderado' : d.saldoMeses === 0 ? 'esgotado' : 'saldo') + '"><td>' + esc(d.texto) + '</td><td>' + esc(estadoTxt) + '</td><td>' +
+          (d.completo && !d.desconsiderado ? d.gozouMeses + (d.gozouMeses === 1 ? ' mês' : ' meses') : '—') + '</td><td>' + (d.completo && !d.desconsiderado ? d.saldoMeses + (d.saldoMeses === 1 ? ' mês' : ' meses') : '—') + '</td><td class="sit-acoes">' + acoes + '</td></tr>';
       }).join('');
       var campoDec = $('s' + i + '-decenio'), atual = campoDec ? campoDec.value.trim() : '';
       var conclusao;
@@ -552,8 +557,9 @@
       if (!sit.tem && !marcada) botoes += '<button type="button" data-indeferir="1" class="sec">Marcar Indeferida</button>';
       el.hidden = false;
       el.innerHTML = '<b>Licença prêmio (estimativa pela planilha)</b>' +
-        (sit.decenios.length ? '<table><thead><tr><th>Decênio</th><th>Situação</th><th>Gozou</th><th>Saldo</th></tr></thead><tbody>' + linhas + '</tbody></table>' : '') +
+        (sit.decenios.length ? '<table><thead><tr><th>Decênio</th><th>Situação</th><th>Gozou</th><th>Saldo</th><th></th></tr></thead><tbody>' + linhas + '</tbody></table>' : '') +
         reinicios + conclusao + (botoes ? '<div class="sit-botoes">' + botoes + '</div>' : '') +
+        '<p class="sit-nota">Para escolher outro decênio, clique em "Usar" na linha dele; "desconsiderar" tira o decênio da conta.</p>' +
         '<p class="sit-nota">' + (semAba ? 'Sem a aba AFASTAMENTO não sei o que já foi gozado nem os impedimentos. ' : '') + 'Confira na Ficha Funcional do SEI, que é a referência.</p>';
     });
   }
@@ -1284,6 +1290,14 @@
         $('c-indeferido').checked = true;
         $('c-indeferido').dispatchEvent(new Event('change', { bubbles: true }));
       }
+    });
+    $('lista-servidores').addEventListener('change', function (e) {
+      var c = e.target.closest('input[data-ignorar]');
+      if (!c) return;
+      var lista = estado.desconsiderar[c.dataset.mat] = estado.desconsiderar[c.dataset.mat] || [], pos = lista.indexOf(c.dataset.ignorar);
+      if (c.checked && pos < 0) lista.push(c.dataset.ignorar);
+      if (!c.checked && pos >= 0) lista.splice(pos, 1);
+      renderizar();
     });
     $('tipo').addEventListener('change', function () { salvarConfig(); montarCamposDoTipo(); renderizar(); });
     ['v-numero', 'v-data', 'v-matricula'].forEach(function (id) {

@@ -163,10 +163,12 @@
    *  - decênios: de 10 em 10 anos a partir da admissão; um impedimento já encerrado recomeça o decênio no último dia dele;
    *  - gozo: dias dos afastamentos "513 - LICENCA PREMIO" (inclusive), preenchendo o decênio mais antigo primeiro, em meses (dias ÷ 30, arredondado);
    *  - tem direito: há decênio completo com saldo e nenhum bloqueio em andamento (inquérito, reclusão).
-   * Devolve { decenios:[{texto, ini, fim, completo, gozouMeses, saldoMeses}], sugerido, tem, bloqueio, impedimentoEmCurso, reinicios } ou null sem admissão.
+   * ignorar (opcional): textos de decênios que o usuário desconsiderou ("2004/2014").
+   * Devolve { decenios:[{texto, ini, fim, completo, gozouMeses, saldoMeses, desconsiderado}], sugerido, tem, bloqueio, impedimentoEmCurso, reinicios } ou null sem admissão.
    */
-  function situacao(afastamentos, admissao, hoje) {
+  function situacao(afastamentos, admissao, hoje, ignorar) {
     if (!admissao) return null;
+    ignorar = ignorar || [];
     hoje = hoje || hojeData();
     var itens = afastamentos || [];
     var imped = unir(itens.filter(function (x) { return (x.nivel === 'impede' || x.nivel === 'condicional') && !x.soAtivo; })).filter(function (x) {
@@ -195,12 +197,14 @@
     var porMes = 30, limite = MESES_POR_DECENIO * porMes;
     decenios.forEach(function (d) {
       if (!d.completo) return;
+      // decênio desconsiderado pelo usuário (ex.: a Ficha diz que já foi gozado antes do sistema): sai da conta e não recebe gozo
+      if (ignorar.indexOf(d.texto) >= 0) { d.desconsiderado = true; d.saldoMeses = 0; return; }
       var usa = Math.min(diasGozados, limite);
       diasGozados -= usa;
       d.gozouMeses = Math.min(MESES_POR_DECENIO, Math.round(usa / porMes));
       d.saldoMeses = MESES_POR_DECENIO - d.gozouMeses;
     });
-    var comSaldo = decenios.filter(function (d) { return d.completo && d.saldoMeses > 0; });
+    var comSaldo = decenios.filter(function (d) { return d.completo && !d.desconsiderado && d.saldoMeses > 0; });
     return { decenios: decenios, sugerido: comSaldo.length && !bloqueio ? comSaldo[0].texto : null, tem: comSaldo.length > 0 && !bloqueio,
       bloqueio: bloqueio, impedimentoEmCurso: impedimentoEmCurso, reinicios: reinicios };
   }

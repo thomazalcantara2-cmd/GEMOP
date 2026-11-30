@@ -137,6 +137,20 @@ test('situacao: 179 dias contam como 6 meses (decênio esgotado)', () => {
   assert.strictEqual(r.sugerido, '2014/2024');
 });
 
+test('situacao: decênio desconsiderado sai da conta e o gozo vai para o seguinte', () => {
+  const idx = A.indexar([premio('1', '01/03/2015', '28/08/2015')]);   // 180 dias
+  const normal = A.situacao(idx['000000001'], dt(1, 3, 2004), dt(1, 3, 2026));
+  assert.deepStrictEqual(normal.decenios.map(d => d.gozouMeses), [6, 0, 0]);
+  assert.strictEqual(normal.sugerido, '2014/2024');
+  const sem = A.situacao(idx['000000001'], dt(1, 3, 2004), dt(1, 3, 2026), ['2004/2014']);
+  assert.strictEqual(sem.decenios[0].desconsiderado, true);
+  assert.deepStrictEqual(sem.decenios.map(d => d.gozouMeses), [0, 6, 0]);   // o gozo passou para o decênio seguinte
+  assert.strictEqual(sem.sugerido, null);
+  assert.strictEqual(sem.tem, false);
+  const dois = A.situacao([], dt(1, 3, 2004), dt(1, 3, 2026), ['2004/2014']);
+  assert.strictEqual(dois.sugerido, '2014/2024');
+});
+
 test('situacao: sem decênio completo ou com tudo gozado, não tem direito', () => {
   const novo = A.situacao([], dt(1, 3, 2020), dt(1, 3, 2026));
   assert.strictEqual(novo.tem, false);
