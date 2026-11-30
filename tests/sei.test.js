@@ -268,3 +268,22 @@ test('geral: homônimos na planilha pedem escolha; nome com menos de 3 palavras 
   assert.strictEqual(r.servidores.length, 2);              // os dois homônimos; ANA LIMA (2 palavras) não é achada pelo texto
   assert.match(r.alertas.join(' '), /mais de um servidor possível/);
 });
+
+test('lerFicha: Ficha com ciclo aquisitivo ajustado, "TEM 17 (MESES) DISPONÍVEIS", espaços repetidos de PDF e inquérito', () => {
+  const texto = [
+    'NOME: FULANO DE TESTE DA SILVA', 'MATRÍCULA: 11.4359.1', 'ADMISSÃO: 01/09/1988',
+    'INFORMAÇÕES COMPLEMENTARES: NÃO RESPONDE À INQUÉRITO', 'ADMINISTRATIVO',
+    'NO   DECÊNIO   DE   1988/1998,   CONSTATA-SE QUE O CONTRATO FOI RESCINDIDO ... AJUSTANDO-SE O CICLO AQUISITIVO PARA O PERÍODO DE 1993/2003.',
+    'NO DECÊNIO DE   1993/2003,   GOZOU   01 MÊS   DE LICENÇA-PRÊMIO.',
+    'NO DECÊNIO DE   2003/2013,   NÃO   GOZOU   DE LICENÇA-PRÊMIO.',
+    'NO DECÊNIO DE 2013/2023, NÃO GOZOU DE LICENÇA-PRÊMIO.',
+    'TEM 17 (MESES) DISPONÍVEIS PARA GOZO DE LICENÇA-PRÊMIO.'
+  ].join('\n');
+  const f = S.lerFicha(texto);
+  assert.deepStrictEqual(f.decenios, [{ ini: 1993, fim: 2003, gozou: 1 }, { ini: 2003, fim: 2013, gozou: 0 }, { ini: 2013, fim: 2023, gozou: 0 }]);
+  assert.strictEqual(f.saldo, 17);
+  assert.strictEqual(f.inquerito, 'nao');
+  assert.deepStrictEqual(S.decenioSugerido(f.decenios), { ini: 1993, fim: 2003, gozou: 1 });
+  assert.strictEqual(S.lerFicha(texto.replace('NÃO RESPONDE', 'RESPONDE')).inquerito, 'sim');
+  assert.strictEqual(S.lerFicha(texto.replace(/INFORMAÇÕES COMPLEMENTARES[^\n]*\nADMINISTRATIVO/, '')).inquerito, null);
+});

@@ -156,6 +156,37 @@
     return 'constam, no decênio ' + dec.ini + '/' + dec.fim + ', ' + (impedem.length === 1 ? 'impedimento por ' : 'impedimentos por ') + quais + efeito + '.';
   }
 
+  // Inquérito administrativo ou reclusão em andamento na data
+  function bloqueioAtivo(itens, hoje) {
+    hoje = hoje || hojeData();
+    return (itens || []).some(function (x) { return x.soAtivo && (emAberto(x.fim) || comparar(x.fim, hoje) >= 0) && comparar(x.inicio, hoje) <= 0; });
+  }
+
+  // O processo do SEI vale mais que a planilha: se a Ficha diz "NÃO RESPONDE" a inquérito, o 516 da planilha sai; se diz que responde, entra
+  function aplicarInquerito(itens, valor, hoje) {
+    var lista = (itens || []).slice();
+    if (valor === 'nao') return lista.filter(function (x) { return !(x.soAtivo && x.rotulo === IMPEDE[516]); });
+    if (valor === 'sim' && !lista.some(function (x) { return x.soAtivo && x.rotulo === IMPEDE[516]; })) {
+      lista.push({ inicio: hoje || hojeData(), fim: null, afastamento: '516 - RESPONDENDO A PROCESSO ADM', nivel: 'impede', rotulo: IMPEDE[516], soAtivo: true });
+    }
+    return lista;
+  }
+
+  /*
+   * Decênios como a Ficha Funcional do processo do SEI informa (vale mais que a estimativa pela planilha, que ignora ajustes
+   * de ciclo aquisitivo, reintegrações etc.). decenios: [{ ini, fim, gozou }] de SeiProcesso.lerFicha; ignorar: textos desconsiderados.
+   */
+  function deFicha(decenios, ignorar) {
+    var ign = ignorar || [];
+    var lista = (decenios || []).map(function (d) {
+      var texto = d.ini + '/' + d.fim, ignorado = ign.indexOf(texto) >= 0, gozou = Math.min(MESES_POR_DECENIO, d.gozou || 0);
+      return { texto: texto, ini: { a: d.ini, m: 1, d: 1 }, fim: { a: d.fim, m: 1, d: 1 }, completo: true, gozouMeses: gozou,
+        saldoMeses: ignorado ? 0 : MESES_POR_DECENIO - gozou, desconsiderado: ignorado };
+    });
+    var comSaldo = lista.filter(function (d) { return !d.desconsiderado && d.saldoMeses > 0; });
+    return { decenios: lista, sugerido: comSaldo.length ? comSaldo[0].texto : null, tem: comSaldo.length > 0, bloqueio: false, impedimentoEmCurso: false, reinicios: [], fonte: 'sei' };
+  }
+
   var MESES_POR_DECENIO = 6;   // cada decênio dá 6 meses de licença prêmio; 1 mês = 30 dias
 
   /*
@@ -174,7 +205,7 @@
     var imped = unir(itens.filter(function (x) { return (x.nivel === 'impede' || x.nivel === 'condicional') && !x.soAtivo; })).filter(function (x) {
       return x.nivel !== 'condicional' || diasEntre(x.inicio, emAberto(x.fim) ? hoje : x.fim) > DIAS_MAX_FAMILIA;
     });
-    var bloqueio = itens.some(function (x) { return x.soAtivo && (emAberto(x.fim) || comparar(x.fim, hoje) >= 0) && comparar(x.inicio, hoje) <= 0; });
+    var bloqueio = bloqueioAtivo(itens, hoje);
     var decenios = [], reinicios = [], inicio = admissao, impedimentoEmCurso = false;
     for (var volta = 0; volta < 12; volta++) {
       var fim = somarAnos(inicio, 10);
@@ -223,7 +254,7 @@
     return out;
   }
 
-  var api = { situacao: situacao, classificar: classificar, indexar: indexar, chave: chave, lerDecenio: lerDecenio, unir: unir, analisar: analisar, avisos: avisos, textoObservacao: textoObservacao };
+  var api = { situacao: situacao, deFicha: deFicha, bloqueioAtivo: bloqueioAtivo, aplicarInquerito: aplicarInquerito, classificar: classificar, indexar: indexar, chave: chave, lerDecenio: lerDecenio, unir: unir, analisar: analisar, avisos: avisos, textoObservacao: textoObservacao };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else global.Afastamentos = api;
 })(typeof window !== 'undefined' ? window : this);

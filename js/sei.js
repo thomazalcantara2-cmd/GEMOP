@@ -165,10 +165,14 @@
   function lerFicha(texto) {
     var nome = campoRotulado(texto, 'NOME');
     if (!nome) return null;
-    var decenios = [], re = /NO DEC[ÊE]NIO DE\s*(\d{4})\s*\/\s*(\d{4})\s*,?\s*(N[ÃA]O GOZOU|GOZOU\s+(\d+)\s+M[ÊE]S(?:ES)?)/gi, m;
+    var decenios = [], re = /NO\s+DEC[ÊE]NIO\s+DE\s*(\d{4})\s*\/\s*(\d{4})\s*,?\s*(N[ÃA]O\s+GOZOU|GOZOU\s+(\d+)\s+M[ÊE]S(?:ES)?)/gi, m;   // \s+: PDFs trazem espaços repetidos
     while ((m = re.exec(texto))) decenios.push({ ini: +m[1], fim: +m[2], gozou: m[4] ? +m[4] : 0 });
     decenios.sort(function (a, b) { return a.ini - b.ini; });
-    var saldo = texto.match(/TEM\s*\(?\s*(\d+)\s*M[ÊE]S(?:ES)?\s*\)?\s*DISPON/i);
+    // "TEM 17 (MESES) DISPONÍVEIS" ou "TEM 5 MESES DISPONÍVEIS"
+    var saldo = texto.match(/TEM\s*\(?\s*(\d+)\s*\)?\s*\(?\s*M[ÊE]S(?:ES)?\s*\)?\s*DISPON/i);
+    // "INFORMAÇÕES COMPLEMENTARES: NÃO RESPONDE À INQUÉRITO ADMINISTRATIVO" (o que está no processo vale mais que a planilha)
+    var inq = texto.match(/INFORMA[ÇC][ÕO]ES\s+COMPLEMENTARES\s*:\s*([^\n]*(?:\n[^\n]*)?)/i), inquerito = null;
+    if (inq) inquerito = /N[ÃA]O\s+RESPONDE/i.test(inq[1]) ? 'nao' : (/RESPONDE\s+(?:A|À)\s+INQU[ÉE]RITO/i.test(inq[1]) ? 'sim' : null);
     var adm = campoRotulado(texto, 'ADMISS[ÃA]O');
     return {
       nome: nome,
@@ -179,7 +183,8 @@
       lotacao: campoRotulado(texto, 'LOTA[ÇC][ÃA]O'),
       assunto: campoRotulado(texto, 'ASSUNTO'),
       decenios: decenios,
-      saldo: saldo ? +saldo[1] : null
+      saldo: saldo ? +saldo[1] : null,
+      inquerito: inquerito
     };
   }
 

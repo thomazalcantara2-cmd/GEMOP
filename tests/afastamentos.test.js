@@ -183,3 +183,26 @@ test('situacao: inquérito em andamento bloqueia (sem sugestão); licença em an
   assert.deepStrictEqual(l.decenios.map(d => d.texto), ['2004/2014']);
   assert.strictEqual(A.situacao([], null), null);
 });
+
+// ---------- o processo do SEI vale mais que a planilha ----------
+test('deFicha: usa os decênios da Ficha do processo (ciclo ajustado), com gozo e saldo informados', () => {
+  const r = A.deFicha([{ ini: 1993, fim: 2003, gozou: 1 }, { ini: 2003, fim: 2013, gozou: 0 }, { ini: 2013, fim: 2023, gozou: 0 }]);
+  assert.deepStrictEqual(r.decenios.map(d => d.texto), ['1993/2003', '2003/2013', '2013/2023']);
+  assert.deepStrictEqual(r.decenios.map(d => d.saldoMeses), [5, 6, 6]);
+  assert.strictEqual(r.sugerido, '1993/2003');
+  assert.strictEqual(r.tem, true);
+  assert.strictEqual(r.fonte, 'sei');
+  const sem = A.deFicha([{ ini: 1993, fim: 2003, gozou: 1 }, { ini: 2003, fim: 2013, gozou: 6 }], ['1993/2003']);
+  assert.strictEqual(sem.sugerido, null);
+  assert.strictEqual(sem.tem, false);
+  assert.strictEqual(sem.decenios[0].desconsiderado, true);
+});
+
+test('aplicarInquerito: a Ficha diz "NÃO RESPONDE" -> tira o 516 da planilha; diz que responde -> bloqueia mesmo sem registro', () => {
+  const hoje = dt(1, 3, 2026);
+  const idx = A.indexar([linha('1', '516 - RESPONDENDO A PROCESSO ADM', '01/06/2025', '31/12/9999')]);
+  assert.strictEqual(A.bloqueioAtivo(idx['000000001'], hoje), true);
+  assert.strictEqual(A.bloqueioAtivo(A.aplicarInquerito(idx['000000001'], 'nao', hoje), hoje), false);
+  assert.strictEqual(A.bloqueioAtivo(A.aplicarInquerito(idx['000000001'], null, hoje), hoje), true);   // a Ficha não fala: vale a planilha
+  assert.strictEqual(A.bloqueioAtivo(A.aplicarInquerito([], 'sim', hoje), hoje), true);
+});

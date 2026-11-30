@@ -1221,6 +1221,37 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
     return 'constam, no decênio ' + dec.ini + '/' + dec.fim + ', ' + (impedem.length === 1 ? 'impedimento por ' : 'impedimentos por ') + quais + efeito + '.';
   }
 
+  // Inquérito administrativo ou reclusão em andamento na data
+  function bloqueioAtivo(itens, hoje) {
+    hoje = hoje || hojeData();
+    return (itens || []).some(function (x) { return x.soAtivo && (emAberto(x.fim) || comparar(x.fim, hoje) >= 0) && comparar(x.inicio, hoje) <= 0; });
+  }
+
+  // O processo do SEI vale mais que a planilha: se a Ficha diz "NÃO RESPONDE" a inquérito, o 516 da planilha sai; se diz que responde, entra
+  function aplicarInquerito(itens, valor, hoje) {
+    var lista = (itens || []).slice();
+    if (valor === 'nao') return lista.filter(function (x) { return !(x.soAtivo && x.rotulo === IMPEDE[516]); });
+    if (valor === 'sim' && !lista.some(function (x) { return x.soAtivo && x.rotulo === IMPEDE[516]; })) {
+      lista.push({ inicio: hoje || hojeData(), fim: null, afastamento: '516 - RESPONDENDO A PROCESSO ADM', nivel: 'impede', rotulo: IMPEDE[516], soAtivo: true });
+    }
+    return lista;
+  }
+
+  /*
+   * Decênios como a Ficha Funcional do processo do SEI informa (vale mais que a estimativa pela planilha, que ignora ajustes
+   * de ciclo aquisitivo, reintegrações etc.). decenios: [{ ini, fim, gozou }] de SeiProcesso.lerFicha; ignorar: textos desconsiderados.
+   */
+  function deFicha(decenios, ignorar) {
+    var ign = ignorar || [];
+    var lista = (decenios || []).map(function (d) {
+      var texto = d.ini + '/' + d.fim, ignorado = ign.indexOf(texto) >= 0, gozou = Math.min(MESES_POR_DECENIO, d.gozou || 0);
+      return { texto: texto, ini: { a: d.ini, m: 1, d: 1 }, fim: { a: d.fim, m: 1, d: 1 }, completo: true, gozouMeses: gozou,
+        saldoMeses: ignorado ? 0 : MESES_POR_DECENIO - gozou, desconsiderado: ignorado };
+    });
+    var comSaldo = lista.filter(function (d) { return !d.desconsiderado && d.saldoMeses > 0; });
+    return { decenios: lista, sugerido: comSaldo.length ? comSaldo[0].texto : null, tem: comSaldo.length > 0, bloqueio: false, impedimentoEmCurso: false, reinicios: [], fonte: 'sei' };
+  }
+
   var MESES_POR_DECENIO = 6;   // cada decênio dá 6 meses de licença prêmio; 1 mês = 30 dias
 
   /*
@@ -1239,7 +1270,7 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
     var imped = unir(itens.filter(function (x) { return (x.nivel === 'impede' || x.nivel === 'condicional') && !x.soAtivo; })).filter(function (x) {
       return x.nivel !== 'condicional' || diasEntre(x.inicio, emAberto(x.fim) ? hoje : x.fim) > DIAS_MAX_FAMILIA;
     });
-    var bloqueio = itens.some(function (x) { return x.soAtivo && (emAberto(x.fim) || comparar(x.fim, hoje) >= 0) && comparar(x.inicio, hoje) <= 0; });
+    var bloqueio = bloqueioAtivo(itens, hoje);
     var decenios = [], reinicios = [], inicio = admissao, impedimentoEmCurso = false;
     for (var volta = 0; volta < 12; volta++) {
       var fim = somarAnos(inicio, 10);
@@ -1288,7 +1319,7 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
     return out;
   }
 
-  var api = { situacao: situacao, classificar: classificar, indexar: indexar, chave: chave, lerDecenio: lerDecenio, unir: unir, analisar: analisar, avisos: avisos, textoObservacao: textoObservacao };
+  var api = { situacao: situacao, deFicha: deFicha, bloqueioAtivo: bloqueioAtivo, aplicarInquerito: aplicarInquerito, classificar: classificar, indexar: indexar, chave: chave, lerDecenio: lerDecenio, unir: unir, analisar: analisar, avisos: avisos, textoObservacao: textoObservacao };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else global.Afastamentos = api;
 })(typeof window !== 'undefined' ? window : this);
@@ -1878,10 +1909,14 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
   function lerFicha(texto) {
     var nome = campoRotulado(texto, 'NOME');
     if (!nome) return null;
-    var decenios = [], re = /NO DEC[ÊE]NIO DE\s*(\d{4})\s*\/\s*(\d{4})\s*,?\s*(N[ÃA]O GOZOU|GOZOU\s+(\d+)\s+M[ÊE]S(?:ES)?)/gi, m;
+    var decenios = [], re = /NO\s+DEC[ÊE]NIO\s+DE\s*(\d{4})\s*\/\s*(\d{4})\s*,?\s*(N[ÃA]O\s+GOZOU|GOZOU\s+(\d+)\s+M[ÊE]S(?:ES)?)/gi, m;   // \s+: PDFs trazem espaços repetidos
     while ((m = re.exec(texto))) decenios.push({ ini: +m[1], fim: +m[2], gozou: m[4] ? +m[4] : 0 });
     decenios.sort(function (a, b) { return a.ini - b.ini; });
-    var saldo = texto.match(/TEM\s*\(?\s*(\d+)\s*M[ÊE]S(?:ES)?\s*\)?\s*DISPON/i);
+    // "TEM 17 (MESES) DISPONÍVEIS" ou "TEM 5 MESES DISPONÍVEIS"
+    var saldo = texto.match(/TEM\s*\(?\s*(\d+)\s*\)?\s*\(?\s*M[ÊE]S(?:ES)?\s*\)?\s*DISPON/i);
+    // "INFORMAÇÕES COMPLEMENTARES: NÃO RESPONDE À INQUÉRITO ADMINISTRATIVO" (o que está no processo vale mais que a planilha)
+    var inq = texto.match(/INFORMA[ÇC][ÕO]ES\s+COMPLEMENTARES\s*:\s*([^\n]*(?:\n[^\n]*)?)/i), inquerito = null;
+    if (inq) inquerito = /N[ÃA]O\s+RESPONDE/i.test(inq[1]) ? 'nao' : (/RESPONDE\s+(?:A|À)\s+INQU[ÉE]RITO/i.test(inq[1]) ? 'sim' : null);
     var adm = campoRotulado(texto, 'ADMISS[ÃA]O');
     return {
       nome: nome,
@@ -1892,7 +1927,8 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
       lotacao: campoRotulado(texto, 'LOTA[ÇC][ÃA]O'),
       assunto: campoRotulado(texto, 'ASSUNTO'),
       decenios: decenios,
-      saldo: saldo ? +saldo[1] : null
+      saldo: saldo ? +saldo[1] : null,
+      inquerito: inquerito
     };
   }
 
@@ -3125,6 +3161,7 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
     base: [],
     secretarias: {},    // código do centro de custo -> nome da secretaria
     selecionados: [],   // servidores da portaria, na ordem escolhida
+    fichasSei: {},      // Ficha Funcional lida nos processos do SEI, por nº do processo (vale mais que a planilha)
     desconsiderar: {},  // decênios que o usuário tirou da conta no quadro da licença prêmio: { matrícula: ['2004/2014'] }
     valores: {},        // campos comuns, por tipo de portaria: { idDoCampo: texto }
     escolhaSecretaria: {}, // matrícula -> 'municipal' | 'trabalho'
@@ -3600,8 +3637,10 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
     });
     // licença prêmio: impedimentos do decênio pela aba AFASTAMENTO; a observação entra no texto da portaria (editável na folha)
     var analise = null;
-    if (tipoAtual().id === 'licenca-premio' && A && estado.afastIdx) {
-      analise = A.analisar(estado.afastIdx[s.matricula] || [], s.admissao, campos.decenio, D.paraData($('v-data').value) || D.paraData(hojeISO()));
+    var fsei = tipoAtual().id === 'licenca-premio' ? fichaDoSei(s) : null;
+    if (tipoAtual().id === 'licenca-premio' && A && (estado.afastIdx || fsei)) {
+      var dataAnalise = D.paraData($('v-data').value) || D.paraData(hojeISO());
+      analise = A.analisar(afastamentosDe(s, dataAnalise, fsei), s.admissao || (fsei && fsei.servidor.admissao), campos.decenio, dataAnalise);
       if (analise && analise.observacao && !($('c-indeferido') && $('c-indeferido').checked)) campos.obsAfastamento = analise.observacao;
     }
     return { nome: s.nome, matricula: s.matricula, cargo: R.capitalizar(s.cargoNome), secretaria: secretariaDe(s), sexo: s.sexo, campos: campos,
@@ -3628,18 +3667,40 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
     return cfg;
   }
 
+  // Ficha Funcional (do processo do SEI) deste servidor, se algum processo lido a trouxe: pela matrícula e, se não der, pelo nome
+  function fichaDoSei(s) {
+    var achada = null;
+    Object.keys(estado.fichasSei).forEach(function (k) {
+      var f = estado.fichasSei[k].servidor;
+      if (SEI.matriculaCombina(s.matricula, f.matricula) || D.normalizar(f.nome) === D.normalizar(s.nome)) achada = estado.fichasSei[k];
+    });
+    return achada;
+  }
+
+  // Afastamentos do servidor na planilha, acertados pelo que o processo informa sobre inquérito
+  function afastamentosDe(s, dataDoc, fs) {
+    var lista = estado.afastIdx ? (estado.afastIdx[s.matricula] || []) : [];
+    return fs ? A.aplicarInquerito(lista, fs.servidor.inquerito, dataDoc) : lista;
+  }
+
   // Licença prêmio: quadro com os decênios do servidor (estimativa pela planilha), se tem direito e botões de um clique
   function atualizarSituacoes(escolhidos, dataDoc) {
     var ehLP = tipoAtual().id === 'licenca-premio' && A;
     escolhidos.forEach(function (s, i) {
       var el = $('sit-' + i);
       if (!el) return;
-      if (!ehLP || !s.admissao) { el.hidden = true; el.innerHTML = ''; return; }
+      var fs = ehLP ? fichaDoSei(s) : null;
+      if (!ehLP || (!s.admissao && !fs)) { el.hidden = true; el.innerHTML = ''; return; }
       var i_ = estado.indice, carregando = i_ && i_.carregarAfastamentos && !estado.afastIdx;
-      if (carregando) { el.hidden = false; el.innerHTML = '<b>Licença prêmio</b><p class="sit-nota">Lendo a aba AFASTAMENTO para calcular os decênios…</p>'; return; }
+      if (carregando && !fs) { el.hidden = false; el.innerHTML = '<b>Licença prêmio</b><p class="sit-nota">Lendo a aba AFASTAMENTO para calcular os decênios…</p>'; return; }
       var ignorados = estado.desconsiderar[s.matricula] || [];
-      var sit = A.situacao(estado.afastIdx ? (estado.afastIdx[s.matricula] || []) : [], s.admissao, dataDoc, ignorados);
+      var lista = afastamentosDe(s, dataDoc, fs);
+      var sit = fs && fs.servidor.decenios.length ? A.deFicha(fs.servidor.decenios, ignorados) : A.situacao(lista, s.admissao, dataDoc, ignorados);
       if (!sit) { el.hidden = true; return; }
+      if (fs && sit.fonte === 'sei') {   // o processo vale mais; a planilha só confere inquérito e reclusão
+        sit.bloqueio = A.bloqueioAtivo(lista, dataDoc);
+        if (sit.bloqueio) { sit.tem = false; sit.sugerido = null; }
+      }
       var semAba = !estado.afastIdx;
       var linhas = sit.decenios.map(function (d) {
         var estadoTxt = !d.completo ? 'completa em ' + D.dataBR(d.fim) : d.desconsiderado ? 'desconsiderado' : (d.saldoMeses === 0 ? 'esgotado' : 'com saldo');
@@ -3661,11 +3722,14 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
       var marcada = $('c-indeferido') && $('c-indeferido').checked;
       if (!sit.tem && !marcada) botoes += '<button type="button" data-indeferir="1" class="sec">Marcar Indeferida</button>';
       el.hidden = false;
-      el.innerHTML = '<b>Licença prêmio (estimativa pela planilha)</b>' +
+      var doSei = sit.fonte === 'sei';
+      el.innerHTML = '<b>' + (doSei ? 'Licença prêmio (Ficha Funcional do processo ' + esc(fs.processo || '') + ')' : 'Licença prêmio (estimativa pela planilha)') + '</b>' +
         (sit.decenios.length ? '<table><thead><tr><th>Decênio</th><th>Situação</th><th>Gozou</th><th>Saldo</th><th></th></tr></thead><tbody>' + linhas + '</tbody></table>' : '') +
         reinicios + conclusao + (botoes ? '<div class="sit-botoes">' + botoes + '</div>' : '') +
         '<p class="sit-nota">Para escolher outro decênio, clique em "Usar" na linha dele; "desconsiderar" tira o decênio da conta.</p>' +
-        '<p class="sit-nota">' + (semAba ? 'Sem a aba AFASTAMENTO não sei o que já foi gozado nem os impedimentos. ' : '') + 'Confira na Ficha Funcional do SEI, que é a referência.</p>';
+        '<p class="sit-nota">' + (doSei
+          ? 'Valem os dados da Ficha Funcional do processo' + (fs.servidor.saldo != null ? ' (a Ficha informa ' + fs.servidor.saldo + ' meses disponíveis)' : '') + (semAba ? '; a aba AFASTAMENTO não foi lida, então inquérito e reclusão não foram conferidos' : '; a planilha só confere inquérito e reclusão') + '.'
+          : (semAba ? 'Sem a aba AFASTAMENTO não sei o que já foi gozado nem os impedimentos. ' : '') + 'Confira na Ficha Funcional do SEI, que é a referência.') + '</p>';
     });
   }
 
@@ -4024,6 +4088,7 @@ var o=[];var l=Array.isArray(e);for(f=n.s.c;f<=n.e.c;++f)s[f]=ya(f);for(var c=n.
   function importarArquivos(arquivos) {
     var procs = SEI.lerProcessos(arquivos);
     procs.forEach(function (p) {
+      if (p.servidor && p.servidor.decenios && p.servidor.decenios.length) estado.fichasSei[p.processo || p.servidor.nome] = { servidor: p.servidor, processo: p.processo };
       var novo = iniciais(p);
       var i = estado.sei.map(function (x) { return x.p.processo; }).indexOf(p.processo);
       if (i >= 0) estado.sei[i] = novo; else estado.sei.push(novo);
