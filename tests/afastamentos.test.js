@@ -16,8 +16,12 @@ test('classificar: impede, depende, verificar e não impede', () => {
   assert.strictEqual(A.classificar('516 - RESPONDENDO A PROCESSO ADM').nivel, 'impede');
   assert.strictEqual(A.classificar('602 - RECLUSAO COM ONUS').nivel, 'impede');
   assert.strictEqual(A.classificar('518 - CEDIDO PARA OUTRO ORGÃO COM ÔNUS PARA ÓRGÃO DE ORIGEM').nivel, 'verificar');
-  ['508 - LICENCA MÉDICA - EFETIVOS', '513 - LICENCA PREMIO', '512 - LICENCA MATERNIDADE -INSS', '614 - LICENCA LUTO',
+  ['508 - LICENCA MÉDICA - EFETIVOS', '512 - LICENCA MATERNIDADE -INSS', '614 - LICENCA LUTO',
     '502 - APOSENTADORIA', '639 - DISPENSA SEM JUSTA CAUSA', '629 - LICENCA PARA EXERCICIO DE MANDATO SINDICAL'].forEach(t => assert.strictEqual(A.classificar(t).nivel, '', t));
+});
+
+test('classificar: licença prêmio gozada é guardada para o saldo, mas não impede', () => {
+  assert.strictEqual(A.classificar('513 - LICENCA PREMIO').nivel, 'premio');
 });
 
 test('classificar: tipo sem código usa palavras e o código SEFIP', () => {
@@ -109,4 +113,59 @@ test('analisar: o que é "verificar" vai só para os avisos; decênio ainda não
   assert.ok(A.avisos(futuro).some(t => /só se completa em 15\/06\/2034/.test(t)));
   assert.strictEqual(A.analisar([], null, '2014/2024'), null);
   assert.strictEqual(A.analisar([], dt(15, 6, 2004), '2013/____'), null);
+});
+
+// ---------- situação da licença prêmio (decênios, saldo e direito) ----------
+const premio = (mat, ini, fim) => linha(mat, '513 - LICENCA PREMIO', ini, fim);
+
+test('situacao: decênios completos pela admissão, gozo em meses (dias ÷ 30) e saldo', () => {
+  const idx = A.indexar([premio('1', '01/03/2015', '28/08/2015'), premio('1', '01/02/2017', '30/03/2017')]);   // 180 dias (6 meses) + 58 dias
+  const r = A.situacao(idx['000000001'], dt(1, 3, 2004), dt(1, 3, 2026));
+  assert.deepStrictEqual(r.decenios.map(d => d.texto), ['2004/2014', '2014/2024', '2024/2034']);
+  assert.deepStrictEqual(r.decenios.map(d => d.completo), [true, true, false]);
+  assert.deepStrictEqual(r.decenios.map(d => d.gozouMeses), [6, 2, 0]);   // 238 dias: 180 no mais antigo, 58 (≈2 meses) no seguinte
+  assert.strictEqual(r.decenios[0].saldoMeses, 0);
+  assert.strictEqual(r.decenios[1].saldoMeses, 4);
+  assert.strictEqual(r.sugerido, '2014/2024');
+  assert.strictEqual(r.tem, true);
+});
+
+test('situacao: 179 dias contam como 6 meses (decênio esgotado)', () => {
+  const idx = A.indexar([premio('1', '19/02/2018', '16/08/2018')]);   // 179 dias corridos, inclusive
+  const r = A.situacao(idx['000000001'], dt(1, 3, 2004), dt(1, 3, 2026));
+  assert.strictEqual(r.decenios[0].gozouMeses, 6);
+  assert.strictEqual(r.sugerido, '2014/2024');
+});
+
+test('situacao: sem decênio completo ou com tudo gozado, não tem direito', () => {
+  const novo = A.situacao([], dt(1, 3, 2020), dt(1, 3, 2026));
+  assert.strictEqual(novo.tem, false);
+  assert.strictEqual(novo.sugerido, null);
+  assert.strictEqual(novo.decenios[0].completo, false);
+  const tudo = A.indexar([premio('1', '01/01/2016', '29/06/2016'), premio('1', '01/01/2019', '29/06/2019')]);
+  const r = A.situacao(tudo['000000001'], dt(1, 3, 2004), dt(1, 3, 2026));
+  assert.strictEqual(r.tem, false);
+  assert.deepStrictEqual(r.decenios.slice(0, 2).map(d => d.saldoMeses), [0, 0]);
+});
+
+test('situacao: impedimento encerrado recomeça o decênio no último dia dele', () => {
+  const idx = A.indexar([linha('1', '507 - LICENCA SEM VENCIMENTO', '01/06/2010', '30/11/2010')]);
+  const r = A.situacao(idx['000000001'], dt(1, 3, 2004), dt(1, 3, 2026));
+  assert.deepStrictEqual(r.decenios.map(d => d.texto), ['2010/2020', '2020/2030']);
+  assert.deepStrictEqual(r.decenios.map(d => d.completo), [true, false]);
+  assert.deepStrictEqual(r.reinicios[0].data, dt(30, 11, 2010));
+  assert.strictEqual(r.sugerido, '2010/2020');
+});
+
+test('situacao: inquérito em andamento bloqueia (sem sugestão); licença em andamento impede novo decênio; sem admissão devolve null', () => {
+  const inq = A.indexar([linha('1', '516 - RESPONDENDO A PROCESSO ADM', '01/06/2025', '31/12/9999')]);
+  const b = A.situacao(inq['000000001'], dt(1, 3, 2004), dt(1, 3, 2026));
+  assert.strictEqual(b.bloqueio, true);
+  assert.strictEqual(b.tem, false);
+  assert.strictEqual(b.sugerido, null);
+  const lic = A.indexar([linha('1', '605 - LICENCA PARA ACOMPANHAMENTO CONJUGE', '01/06/2015', '31/12/9999')]);
+  const l = A.situacao(lic['000000001'], dt(1, 3, 2004), dt(1, 3, 2026));
+  assert.strictEqual(l.impedimentoEmCurso, true);
+  assert.deepStrictEqual(l.decenios.map(d => d.texto), ['2004/2014']);
+  assert.strictEqual(A.situacao([], null), null);
 });

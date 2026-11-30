@@ -138,6 +138,20 @@
   .servidor-topo button:hover { background: rgba(255,255,255,.3); }
   .servidor-campos { padding: 0 10px 8px; background: var(--sel); }
   .servidor-campos:empty { display: none; }
+  .situacao-lp { margin-top: 8px; padding: 8px 10px; border: 1px solid var(--borda); border-radius: 9px; background: var(--painel); font-size: 12px; }
+  .situacao-lp b { font-size: 12.5px; }
+  .situacao-lp table { width: 100%; border-collapse: collapse; margin: 6px 0 4px; }
+  .situacao-lp th { text-align: left; font-weight: 700; color: var(--suave); font-size: 11px; padding: 2px 4px; }
+  .situacao-lp td { padding: 3px 4px; border-top: 1px solid var(--borda); }
+  .situacao-lp tr.saldo td:first-child { font-weight: 700; color: #166534; }
+  .situacao-lp tr.esgotado td, .situacao-lp tr.futuro td { color: var(--suave); }
+  .sit-concl { margin: 4px 0; padding: 5px 8px; border-radius: 7px; }
+  .sit-concl.ok { background: #e7f6ec; color: #166534; }
+  .sit-concl.nao { background: #fdecec; color: #9b1c1c; }
+  .sit-nota { margin: 3px 0 0; color: var(--suave); font-size: 11px; }
+  .sit-botoes { display: flex; flex-wrap: wrap; gap: 6px; margin: 6px 0 2px; }
+  .sit-botoes button { padding: 5px 10px; border-radius: 8px; border: 1px solid #1f5fa8; background: #1f5fa8; color: #fff; font-weight: 700; font-size: 12px; cursor: pointer; }
+  .sit-botoes button.sec { background: #fff; color: #9b1c1c; border-color: #e5a3a3; }
   .servidor-campos select, .servidor-campos input { background: var(--painel); }
   .cartao-dados { }
   .cartao-corpo { padding: 0; }

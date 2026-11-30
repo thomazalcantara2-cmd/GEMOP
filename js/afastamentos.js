@@ -48,6 +48,7 @@
     if (IMPEDE[cod]) return { nivel: 'impede', rotulo: IMPEDE[cod], soAtivo: !!SO_EM_ANDAMENTO[cod] };
     if (CONDICIONAL[cod]) return { nivel: 'condicional', rotulo: CONDICIONAL[cod] };
     if (VERIFICAR[cod]) return { nivel: 'verificar', rotulo: VERIFICAR[cod] };
+    if (cod === 513) return { nivel: 'premio', rotulo: 'licença prêmio' };   // gozo anterior: serve para o saldo dos decênios, não impede
     if (cod) return { nivel: '', rotulo: '' };   // código conhecido de outro tipo (licença médica, maternidade, rescisão…): não impede
     var n = norm(afastamento);
     if (/SEM VENCIMENTO|INTERESSE PARTICULAR/.test(n)) return { nivel: 'impede', rotulo: 'licença sem vencimentos' };
@@ -116,6 +117,7 @@
     // inquérito e reclusão só valem em andamento (em qualquer época do decênio); os demais, se caírem dentro do decênio
     var ativo = function (x) { return emAberto(x.fim) || comparar(x.fim, hoje) >= 0; };
     var dentro = unir((afastamentos || []).filter(function (x) {
+      if (x.nivel === 'premio') return false;
       if (x.soAtivo) return ativo(x) && comparar(x.inicio, hoje) <= 0;
       var fim = emAberto(x.fim) ? hoje : x.fim;
       return comparar(x.inicio, janela.fim) < 0 && comparar(fim, janela.ini) >= 0;
@@ -154,6 +156,55 @@
     return 'constam, no decênio ' + dec.ini + '/' + dec.fim + ', ' + (impedem.length === 1 ? 'impedimento por ' : 'impedimentos por ') + quais + efeito + '.';
   }
 
+  var MESES_POR_DECENIO = 6;   // cada decênio dá 6 meses de licença prêmio; 1 mês = 30 dias
+
+  /*
+   * Situação da licença prêmio de um servidor, só pela planilha (estimativa: a Ficha Funcional do SEI é a referência).
+   *  - decênios: de 10 em 10 anos a partir da admissão; um impedimento já encerrado recomeça o decênio no último dia dele;
+   *  - gozo: dias dos afastamentos "513 - LICENCA PREMIO" (inclusive), preenchendo o decênio mais antigo primeiro, em meses (dias ÷ 30, arredondado);
+   *  - tem direito: há decênio completo com saldo e nenhum bloqueio em andamento (inquérito, reclusão).
+   * Devolve { decenios:[{texto, ini, fim, completo, gozouMeses, saldoMeses}], sugerido, tem, bloqueio, impedimentoEmCurso, reinicios } ou null sem admissão.
+   */
+  function situacao(afastamentos, admissao, hoje) {
+    if (!admissao) return null;
+    hoje = hoje || hojeData();
+    var itens = afastamentos || [];
+    var imped = unir(itens.filter(function (x) { return (x.nivel === 'impede' || x.nivel === 'condicional') && !x.soAtivo; })).filter(function (x) {
+      return x.nivel !== 'condicional' || diasEntre(x.inicio, emAberto(x.fim) ? hoje : x.fim) > DIAS_MAX_FAMILIA;
+    });
+    var bloqueio = itens.some(function (x) { return x.soAtivo && (emAberto(x.fim) || comparar(x.fim, hoje) >= 0) && comparar(x.inicio, hoje) <= 0; });
+    var decenios = [], reinicios = [], inicio = admissao, impedimentoEmCurso = false;
+    for (var volta = 0; volta < 12; volta++) {
+      var fim = somarAnos(inicio, 10);
+      var barra = imped.filter(function (x) { return comparar(x.inicio, fim) < 0 && comparar(emAberto(x.fim) ? hoje : x.fim, inicio) > 0; })   // o último dia do impedimento anterior é o início do novo decênio
+        .sort(function (x, y) { return comparar(x.inicio, y.inicio); })[0];
+      if (barra) {
+        if (emAberto(barra.fim)) { impedimentoEmCurso = true; break; }
+        reinicios.push({ data: barra.fim, rotulo: barra.rotulo });
+        inicio = barra.fim;
+        continue;
+      }
+      decenios.push({ texto: inicio.a + '/' + fim.a, ini: inicio, fim: fim, completo: comparar(fim, hoje) <= 0, gozouMeses: 0, saldoMeses: MESES_POR_DECENIO });
+      if (comparar(fim, hoje) > 0) break;
+      inicio = fim;
+    }
+    // gozo: dias de licença prêmio, no decênio mais antigo primeiro
+    var diasGozados = unir(itens.filter(function (x) { return x.nivel === 'premio'; })).reduce(function (n, x) {
+      return n + (emAberto(x.fim) ? 0 : diasEntre(x.inicio, x.fim));
+    }, 0);
+    var porMes = 30, limite = MESES_POR_DECENIO * porMes;
+    decenios.forEach(function (d) {
+      if (!d.completo) return;
+      var usa = Math.min(diasGozados, limite);
+      diasGozados -= usa;
+      d.gozouMeses = Math.min(MESES_POR_DECENIO, Math.round(usa / porMes));
+      d.saldoMeses = MESES_POR_DECENIO - d.gozouMeses;
+    });
+    var comSaldo = decenios.filter(function (d) { return d.completo && d.saldoMeses > 0; });
+    return { decenios: decenios, sugerido: comSaldo.length && !bloqueio ? comSaldo[0].texto : null, tem: comSaldo.length > 0 && !bloqueio,
+      bloqueio: bloqueio, impedimentoEmCurso: impedimentoEmCurso, reinicios: reinicios };
+  }
+
   // Avisos para a tela (texto simples), com o que o programa NÃO consegue conferir
   function avisos(a) {
     if (!a) return [];
@@ -168,7 +219,7 @@
     return out;
   }
 
-  var api = { classificar: classificar, indexar: indexar, chave: chave, lerDecenio: lerDecenio, unir: unir, analisar: analisar, avisos: avisos, textoObservacao: textoObservacao };
+  var api = { situacao: situacao, classificar: classificar, indexar: indexar, chave: chave, lerDecenio: lerDecenio, unir: unir, analisar: analisar, avisos: avisos, textoObservacao: textoObservacao };
   if (typeof module !== 'undefined' && module.exports) module.exports = api;
   else global.Afastamentos = api;
 })(typeof window !== 'undefined' ? window : this);
