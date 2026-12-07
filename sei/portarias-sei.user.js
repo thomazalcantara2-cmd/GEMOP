@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Portarias SEI (GEMOP)
 // @namespace    https://github.com/thomazalcantara2-cmd/GEMOP
-// @version      1.14.1
+// @version      1.14.2
 // @description  Lê o processo no SEI, monta a portaria com as regras do gerador de Portarias (GEMOP) e cria o documento "Portaria" no processo, sem assinatura.
 // @author       SEGEP · Prefeitura do Jaboatão dos Guararapes
 // @match        *://*/sei/*
@@ -32,7 +32,7 @@
   const rootDoc = TOP.document;
   const UI = 'data-gemop-ui';                         // tudo o que criamos na página leva este atributo
   const TIMEOUT_MS = 300000;
-  const VERSION = '1.14.1';
+  const VERSION = '1.14.2';
 
   // ── utilidades ──
   const esc = (t) => String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -436,8 +436,6 @@
   const sanDiag = (s) => String(s || '').replace(/infra_hash=[0-9a-f]{16,}/gi, 'infra_hash=#').replace(/\b(id_[a-z_]+)=\d+/gi, '$1=N').replace(/\b\d{2}\.\d+\.\d{6,}-\d\b/g, 'PROCESSO').replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, 'EMAIL');
 
   // Grava o corpo no editor novo (SEI 5): um POST para sei.urlSalvar com as seções do documento (a principal com o nosso texto).
-  // O formato exato do pedido ainda é descoberto: o SEI responde com a mensagem de erro, que vai para `log` (diagnóstico), e a
-  // tentativa seguinte muda o nome do campo / o formato até o SEI parar de dizer que as seções não foram informadas.
   // A releitura confere. Devolve true se achou o texto, false se não deu para conferir; lança se o SEI recusou.
   async function gravarTextoNovo(ed, bodyHtml, log) {
     const cfg = configEditorNovo(ed.html);
@@ -453,30 +451,33 @@
     corpo.html = corpo.html.replace(/<(p|div)\b[^>]*>(?:(?!<\/\1>)[\s\S])*?Digite aqui o conte[úu]do[\s\S]*?<\/\1>/gi, '');
     const visivel = corpo.html.replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').replace(/Digite aqui o conte[úu]do[^.]*\.*/i, '').trim();
     const meu = bodyHtml;
-    const ent = (h) => Array.from(String(h)).map(ch => ch.codePointAt(0) > 255 ? '&#' + ch.codePointAt(0) + ';' : ch).join('');
-    const mapa = {};
-    secoes.forEach(s => { mapa[s.nome] = ent(s === corpo ? (visivel ? corpo.html : '') + meu : s.html); });
-    const jsonAscii = (o) => JSON.stringify(o).replace(/[\u0080-￿]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
-    const versao = String(cfg.sei.versao == null ? 1 : cfg.sei.versao), idDoc = String((cfg.infra && cfg.infra.idDocumento) || ''), idProc = String(cfg.sei.idProcedimento || '');
-    const comuns = [['hdnVersao', versao], ['versao', versao], ['idDocumento', idDoc], ['idProcedimento', idProc]];
+    // O editor do SEI 5 salva com um POST JSON ("Content-Type: application/json") no formato { secoesConteudo: [...], ignorarNovaVersao: 'N' }.
+    // O formato de cada seção ainda é descoberto: o SEI diz o que está errado ("Nome da seção de conteúdo inválido"…) e a tentativa seguinte muda.
+    const versao = String(cfg.sei.versao == null ? 1 : cfg.sei.versao), idDoc = String((cfg.infra && cfg.infra.idDocumento) || '');
+    const htmlNovo = (visivel ? corpo.html : '') + meu;
+    const itens = (soEditaveis, chaveNome, chaveHtml, numerico) => secoes.filter(s => !soEditaveis || !s.ro)
+      .map(s => ({ [chaveNome]: numerico ? s.nome.replace(/\D/g, '') : s.nome, [chaveHtml]: s === corpo ? htmlNovo : s.html }));
     const url = new URL(String(cfg.sei.urlSalvar).replace(/&amp;/g, '&'), ed.url).href;
-    // formatos a tentar, do mais provável ao menos
-    const tentativas = [];
-    ['secoes', 'secoesConteudo', 'secoesConteudoJSON', 'conteudo'].forEach(n => tentativas.push({ rotulo: 'form ' + n, tipo: 'form', corpo: () => body(comuns.concat([[n, jsonAscii(mapa)]]), [n]) }));
-    ['secoes', 'secoesConteudo', 'secoesConteudoJSON', 'conteudo'].forEach(n => tentativas.push({ rotulo: 'json ' + n, tipo: 'json', corpo: () => jsonAscii(Object.assign({ versao, idDocumento: idDoc, idProcedimento: idProc }, { [n]: mapa })) }));
+    const tentativas = [
+      { rotulo: 'secoesConteudo [{nome, conteudo}] todas as seções', dados: { secoesConteudo: itens(false, 'nome', 'conteudo'), ignorarNovaVersao: 'N' } },
+      { rotulo: 'secoesConteudo [{nome, conteudo}] só as editáveis', dados: { secoesConteudo: itens(true, 'nome', 'conteudo'), ignorarNovaVersao: 'N' } },
+      { rotulo: 'secoesConteudo [{nome numérico, conteudo}]', dados: { secoesConteudo: itens(true, 'nome', 'conteudo', true), ignorarNovaVersao: 'N' } },
+      { rotulo: 'secoesConteudo [{nome, html}]', dados: { secoesConteudo: itens(true, 'nome', 'html'), ignorarNovaVersao: 'N' } },
+      { rotulo: 'secoesConteudo [{nome, conteudo}] com versão e documento', dados: { secoesConteudo: itens(true, 'nome', 'conteudo'), ignorarNovaVersao: 'N', versao, idDocumento: idDoc } },
+      { rotulo: 'secoesConteudo [{nome, conteudo}] ignorando versão', dados: { secoesConteudo: itens(true, 'nome', 'conteudo'), ignorarNovaVersao: 'S' } }
+    ];
     let achou = false, ultimoErro = '';
     for (const t of tentativas) {
       let resp, txt;
       try {
-        resp = await fetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': t.tipo === 'json' ? 'application/json; charset=utf-8' : 'application/x-www-form-urlencoded; charset=iso-8859-1' }, body: t.corpo(), signal: AbortSignal.timeout(TIMEOUT_MS) });
-        txt = new TextDecoder('iso-8859-1').decode(await resp.arrayBuffer());
+        resp = await fetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(t.dados), signal: AbortSignal.timeout(TIMEOUT_MS) });
+        txt = new TextDecoder('utf-8').decode(await resp.arrayBuffer());
       } catch (e) { log && log.push('tentativa [' + t.rotulo + ']: falhou antes da resposta (' + errText(e) + ')'); throw new Error('o SEI não respondeu ao salvar no editor novo'); }
       let json = null; try { json = JSON.parse(txt); } catch { /* resposta não é JSON */ }
       const erro = json && json.erro ? String(json.erro) : '';
-      log && log.push('tentativa [' + t.rotulo + ']: HTTP ' + resp.status + ' · resposta: ' + sanDiag(compact(erro ? '{"erro":"' + erro + '"}' : txt)).slice(0, 300));
-      if (resp.ok && !erro) { achou = true; break; }
+      log && log.push('tentativa [' + t.rotulo + ']: HTTP ' + resp.status + ' · resposta: ' + sanDiag(compact(json ? JSON.stringify(Object.assign({}, json, { trace: undefined })) : txt)).slice(0, 400));
+      if (resp.ok && !erro && !(json && json.confirmarNovaVersao)) { achou = true; break; }
       ultimoErro = erro || 'HTTP ' + resp.status;
-      if (!/se[cç][õo]es do documento n[ãa]o foram informadas/i.test(erro)) break;   // outro erro: o formato do campo está certo, falta outra coisa
     }
     if (!achou) throw new Error('o SEI recusou o texto no editor novo: ' + sanDiag(ultimoErro).slice(0, 200));
     // Prova: relê o editor e confere que o texto está lá
