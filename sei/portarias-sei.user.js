@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Portarias SEI (GEMOP)
 // @namespace    https://github.com/thomazalcantara2-cmd/GEMOP
-// @version      1.15.0
+// @version      1.16.0
 // @description  Lê o processo no SEI, monta a portaria com as regras do gerador de Portarias (GEMOP) e cria o documento "Portaria" no processo, sem assinatura.
 // @author       SEGEP · Prefeitura do Jaboatão dos Guararapes
 // @match        *://*/sei/*
@@ -32,7 +32,7 @@
   const rootDoc = TOP.document;
   const UI = 'data-gemop-ui';                         // tudo o que criamos na página leva este atributo
   const TIMEOUT_MS = 300000;
-  const VERSION = '1.15.0';
+  const VERSION = '1.16.0';
 
   // ── utilidades ──
   const esc = (t) => String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -320,12 +320,51 @@
     return { tempo, relatorio, mediaPag: lentos.length ? (lentos.reduce((n, x) => n + x.reqs.length, 0) / lentos.length) : 0, maisLentos, arquivos, titulos, contexto: [item.contexto, meta.contexto].filter(Boolean).join(' · '), interessados: meta.interessados, processo: item.num || '', pdfs, t };
   }
 
+  // Números de documentos do processo citados no texto ("Despacho nº 1239789") viram o link oficial do SEI (âncora "ancoraSei",
+  // o mesmo que o editor cria ao inserir um link de documento): um clique abre o documento citado.
+  // docs: [{ id (id_documento), numero (número SEI) }] lidos da árvore. Só troca texto solto (nunca dentro de um link).
+  function numerosDaArvore(arvore, arvoreUrl) {
+    return treeDocs(arvore, arvoreUrl).map(d => ({ id: d.id, numero: (/(\d{6,})\)?\s*$/.exec(d.title) || [])[1] || '' })).filter(d => d.numero);
+  }
+  function linkarReferencias(html, docs) {
+    const mapa = new Map((docs || []).map(d => [d.numero, d.id]));
+    if (!mapa.size || !html) return html;
+    const re = new RegExp('(^|[^\\d.\\-/])(' + [...mapa.keys()].join('|') + ')(?![\\d])', 'g');
+    const doc = new DOMParser().parseFromString('<body>' + html + '</body>', 'text/html');
+    const textos = [];
+    const walker = doc.createTreeWalker(doc.body, NodeFilter.SHOW_TEXT);
+    while (walker.nextNode()) if (!walker.currentNode.parentElement.closest('a')) textos.push(walker.currentNode);
+    let trocou = false;
+    for (const no of textos) {
+      const t = no.nodeValue;
+      if (!re.test(t)) continue;
+      re.lastIndex = 0;
+      const frag = doc.createDocumentFragment();
+      let ultimo = 0, m;
+      while ((m = re.exec(t))) {
+        const ini = m.index + m[1].length;
+        frag.append(t.slice(ultimo, ini));
+        const span = doc.createElement('span');
+        span.setAttribute('contenteditable', 'false'); span.setAttribute('style', 'text-indent:0;');
+        const a = doc.createElement('a');
+        a.className = 'ancoraSei'; a.id = 'lnkSei' + mapa.get(m[2]); a.setAttribute('style', 'text-indent:0;'); a.textContent = m[2];
+        span.append(a); frag.append(span);
+        ultimo = ini + m[2].length;
+      }
+      frag.append(t.slice(ultimo));
+      no.replaceWith(frag);
+      trocou = true;
+    }
+    return trocou ? doc.body.innerHTML : html;
+  }
+
   // ── criar a Portaria (tipo, cadastro Público, texto no editor) ──
   // Devolve { docId, numero, titulo, url, gravado, aviso, nota }. Depois que o documento existe, falhas voltam em "aviso" (não lançam).
   async function createPortaria(item, bodyHtml, numero) {
     const t = await readTree(item);
     if (t.sigiloso) throw new Error('processo sigiloso');
     const antes = new Set(treeDocs(t.arvore, t.arvoreUrl).map(d => d.id));
+    const corpoSei = linkarReferencias(bodyHtml, numerosDaArvore(t.arvore, t.arvoreUrl));
     const linkTipo = actionLink(t.arvore, 'documento_escolher_tipo', item.id);
     if (!linkTipo) throw new Error('o SEI não oferece "Incluir Documento" para você neste processo (processo fechado ou de outra unidade)');
     let r = await request(new URL(linkTipo, t.arvoreUrl).href);
@@ -400,13 +439,13 @@
       if (/INFRA_EDITOR_CONFIG/.test(ed.html)) {
         const log = [];
         try {
-          if (!(await gravarTextoNovo(ed, bodyHtml, log))) out.nota = 'o SEI aceitou o texto no editor novo, mas não consegui conferir a releitura: abra a Portaria e confirme';
+          if (!(await gravarTextoNovo(ed, corpoSei, log))) out.nota = 'o SEI aceitou o texto no editor novo, mas não consegui conferir a releitura: abra a Portaria e confirme';
           out.diag = log.join('\n');   // com sucesso ou não, o que o SEI respondeu fica no diagnóstico
         } catch (e) {
           out.diag = (await snapshotEditor(ed)) + '\n' + log.join('\n');
           throw e;
         }
-      } else if (!(await writeBody(ed, bodyHtml))) out.nota = 'o SEI aceitou o texto, mas não consegui conferir a releitura: abra a Portaria e confirme';
+      } else if (!(await writeBody(ed, corpoSei))) out.nota = 'o SEI aceitou o texto, mas não consegui conferir a releitura: abra a Portaria e confirme';
     } catch (e) { out.aviso = errText(e); if (ed && !out.diag) { try { out.diag = await snapshotEditor(ed); } catch { /* sem foto */ } } }
     try {
       const nova = await readTree(item);
