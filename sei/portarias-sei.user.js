@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Portarias SEI (GEMOP)
 // @namespace    https://github.com/thomazalcantara2-cmd/GEMOP
-// @version      1.13.0
+// @version      1.13.1
 // @description  Lê o processo no SEI, monta a portaria com as regras do gerador de Portarias (GEMOP) e cria o documento "Portaria" no processo, sem assinatura.
 // @author       SEGEP · Prefeitura do Jaboatão dos Guararapes
 // @match        *://*/sei/*
@@ -32,7 +32,7 @@
   const rootDoc = TOP.document;
   const UI = 'data-gemop-ui';                         // tudo o que criamos na página leva este atributo
   const TIMEOUT_MS = 300000;
-  const VERSION = '1.13.0';
+  const VERSION = '1.13.1';
 
   // ── utilidades ──
   const esc = (t) => String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -398,11 +398,11 @@
       // SEI 5 (editor novo): guarda uma foto da estrutura da tela (sem dados pessoais) para adaptar o script; e, se a tela ainda
       // trouxer o mesmo formulário, tenta gravar do mesmo jeito (a releitura confere)
       if (/INFRA_EDITOR_CONFIG/.test(ed.html)) {
-        out.diag = snapshotEditor(ed);
+        out.diag = await snapshotEditor(ed);
         if (!/name="txaEditor_/.test(ed.html)) throw new Error('este SEI usa o editor novo (SEI 5), que o script ainda não grava direto');
       }
       if (!(await writeBody(ed, bodyHtml))) out.nota = 'o SEI aceitou o texto, mas não consegui conferir a releitura: abra a Portaria e confirme';
-    } catch (e) { out.aviso = errText(e); if (ed && !out.diag) { try { out.diag = snapshotEditor(ed); } catch { /* sem foto */ } } }
+    } catch (e) { out.aviso = errText(e); if (ed && !out.diag) { try { out.diag = await snapshotEditor(ed); } catch { /* sem foto */ } } }
     try {
       const nova = await readTree(item);
       const lista = treeDocs(nova.arvore, nova.arvoreUrl);
@@ -414,7 +414,8 @@
 
   // Foto da tela do editor, SEM dados pessoais: só a estrutura (formulários, nomes dos campos, scripts e a configuração do editor),
   // com hashes, números de processo/documento e textos longos trocados por marcas. Serve para adaptar o script a uma versão nova do SEI.
-  function snapshotEditor(ed) {
+  // Também olha o(s) arquivo(s) .js do próprio editor (código do SEI, sem dados) atrás do endereço que salva o documento.
+  async function snapshotEditor(ed) {
     const lim = (s, n) => (s.length > n ? s.slice(0, n) + '…' : s);
     const san = (s) => String(s || '')
       .replace(/infra_hash=[0-9a-f]{16,}/gi, 'infra_hash=#')
@@ -423,7 +424,14 @@
       .replace(/\b\d{6,}\b/g, 'N')
       .replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, 'EMAIL')
       .replace(/"[^"\n]{120,}"/g, '"…(texto longo)"')
-      .replace(/'[^'\n]{120,}'/g, "'…(texto longo)'");
+      .replace(/'[^'\n]{120,}'/g, "'…(texto longo)'")
+      .replace(/[^\s"',:{}\[\]]{80,}/g, '…(longo)');
+    const um = (s) => san(s).replace(/\s+/g, ' ');
+    const trechos = (txt, chave, antes, depois, max) => {
+      const r = []; let i = -1;
+      while (r.length < max && (i = txt.indexOf(chave, i + 1)) >= 0) r.push(um(txt.slice(Math.max(0, i - antes), i + depois)));
+      return r;
+    };
     const out = ['DIAGNÓSTICO DO EDITOR (sem dados pessoais)'];
     try {
       const doc = new DOMParser().parseFromString(ed.html, 'text/html');
@@ -434,6 +442,8 @@
           .map(e => (e.name || e.id) + ':' + (e.type || e.tagName.toLowerCase()) + (e.tagName === 'TEXTAREA' || e.type === 'hidden' ? '(' + (e.value || e.textContent || '').length + ')' : '')).join(', ');
         out.push('form#' + (f.id || '?') + ' ' + (f.method || 'get') + ' ' + san(f.getAttribute('action') || '') + ' → ' + lim(campos, 700));
       }
+      const soltos = [...doc.querySelectorAll('input,textarea,select')].filter(e => !e.closest('form')).map(e => (e.name || e.id || '?') + ':' + (e.type || e.tagName.toLowerCase()));
+      if (soltos.length) out.push('campos fora de formulário: ' + lim(soltos.join(', '), 500));
       const ext = [...doc.querySelectorAll('script[src]')].map(s => san(s.getAttribute('src').split('?')[0]).split('/').slice(-3).join('/'));
       out.push('scripts externos: ' + lim(ext.join(', '), 900));
       const marcas = ['INFRA_EDITOR_CONFIG', 'CKEDITOR', 'ClassicEditor', 'DecoupledEditor', 'InlineEditor', 'ckeditor5', 'ck-editor', 'ck-content', 'editor_salvar', 'editor_montar', 'acao_ajax', 'XMLHttpRequest', 'fetch(', '$.ajax', 'contenteditable']
@@ -441,11 +451,51 @@
       out.push('presentes na página: ' + (marcas.join(', ') || '(nenhuma)'));
       const acoes = [...new Set((ed.html.match(/acao(?:_ajax)?=[a-z_]+/g) || []))].slice(0, 30);
       out.push('ações citadas: ' + acoes.join(', '));
-      const i = ed.html.indexOf('INFRA_EDITOR_CONFIG');
-      if (i >= 0) out.push('INFRA_EDITOR_CONFIG: ' + lim(san(ed.html.slice(i, i + 4000)).replace(/\s+/g, ' '), 2600));
-      const j = ed.html.indexOf('CKEDITOR.replace');
-      if (j >= 0) out.push('CKEDITOR.replace: ' + lim(san(ed.html.slice(j, j + 600)).replace(/\s+/g, ' '), 500));
-      out.push('elementos: ' + ['.ck-editor', '.ck-content', '[contenteditable]', 'iframe', 'textarea[name^="txaEditor_"]', '#frmEditor'].map(s => s + '=' + doc.querySelectorAll(s).length).join(' · '));
+      const decl = [...new Set((ed.html.match(/\b(?:var|let|const)\s+[A-Za-z_$][\w$]*/g) || []).map(x => x.replace(/^\w+\s+/, '')).concat((ed.html.match(/\bwindow\.[A-Za-z_$][\w$]*\s*=/g) || []).map(x => x.replace(/\s*=$/, ''))))].slice(0, 80);
+      out.push('variáveis declaradas na página: ' + lim(decl.join(', '), 900));
+      // configuração do editor: lê o objeto (JSON) e mostra as chaves e os valores, menos as listas enormes de plugins e botões
+      const k = ed.html.indexOf('INFRA_EDITOR_CONFIG');
+      if (k >= 0) {
+        const ini = ed.html.indexOf('{', k); let d = 0, str = false, esc = false, fim = -1;
+        for (let i = ini; i >= 0 && i < ed.html.length; i++) {
+          const c = ed.html[i];
+          if (str) { if (esc) esc = false; else if (c === '\\') esc = true; else if (c === '"') str = false; }
+          else if (c === '"') str = true; else if (c === '{') d++; else if (c === '}') { d--; if (!d) { fim = i; break; } }
+        }
+        let cfg = null; try { cfg = JSON.parse(ed.html.slice(ini, fim + 1)); } catch { /* não é JSON puro */ }
+        if (cfg) {
+          out.push('configuração do editor, chaves: ' + Object.keys(cfg).join(', '));
+          for (const c of Object.keys(cfg)) {
+            if (c === 'plugins') out.push('  plugins = ' + (cfg[c] || []).length + ' itens');
+            else if (c === 'toolbar') out.push('  toolbar = ' + lim(um(JSON.stringify(cfg[c])), 300));
+            else out.push('  ' + c + ' = ' + lim(um(JSON.stringify(cfg[c])), 500));
+          }
+        } else out.push('INFRA_EDITOR_CONFIG (texto): ' + lim(um(ed.html.slice(k, k + 4000)), 1800));
+      }
+      for (const chave of ['editor_salvar', 'fetch(', 'XMLHttpRequest']) {
+        const t = trechos(ed.html, chave, 220, 380, 3);
+        t.forEach((x, n) => out.push('contexto "' + chave + '" #' + (n + 1) + ': ' + x));
+      }
+      out.push('elementos: ' + ['.ck-editor', '.ck-content', '[contenteditable]', 'iframe', 'textarea', '#frmEditor'].map(s => s + '=' + doc.querySelectorAll(s).length).join(' · '));
+      // arquivos .js do editor citados na página: procura neles como o documento é salvo
+      const urls = [...new Set((ed.html.match(/["'(]([^"'()\s<>]+\.js(?:\?[^"'()\s<>]*)?)["')]/g) || []).map(x => x.slice(1, -1)))]
+        .filter(u => !/^(https?:)?\/\/(?!sei)/i.test(u)).slice(0, 12);
+      out.push('arquivos .js citados: ' + lim(urls.map(u => san(u.split('?')[0]).split('/').slice(-3).join('/')).join(', '), 700));
+      let lidos = 0;
+      for (const u of urls) {
+        if (lidos >= 4) break;
+        try {
+          const r = await fetch(new URL(u, ed.url).href, { credentials: 'same-origin', signal: AbortSignal.timeout(20000) });
+          if (!r.ok) continue;
+          const js = await r.text();
+          if (js.length > 6e6 || !/editor_salvar|INFRAEDITOR|Salvar/.test(js)) continue;
+          lidos++;
+          out.push('arquivo ' + san(u.split('?')[0]).split('/').slice(-2).join('/') + ' (' + Math.round(js.length / 1024) + ' KB):');
+          for (const chave of ['editor_salvar', 'acao=editor', 'salvarDocumento', 'FormData', 'fetch(']) {
+            trechos(js, chave, 260, 520, 2).forEach((x, n) => out.push('  contexto "' + chave + '" #' + (n + 1) + ': ' + x));
+          }
+        } catch { /* arquivo não lido */ }
+      }
     } catch (e) { out.push('erro ao montar o diagnóstico: ' + (e && e.message)); }
     return out.join('\n');
   }
