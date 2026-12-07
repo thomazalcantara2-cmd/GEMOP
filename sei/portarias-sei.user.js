@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Portarias SEI (GEMOP)
 // @namespace    https://github.com/thomazalcantara2-cmd/GEMOP
-// @version      1.12.0
+// @version      1.13.0
 // @description  Lê o processo no SEI, monta a portaria com as regras do gerador de Portarias (GEMOP) e cria o documento "Portaria" no processo, sem assinatura.
 // @author       SEGEP · Prefeitura do Jaboatão dos Guararapes
 // @match        *://*/sei/*
@@ -32,7 +32,7 @@
   const rootDoc = TOP.document;
   const UI = 'data-gemop-ui';                         // tudo o que criamos na página leva este atributo
   const TIMEOUT_MS = 300000;
-  const VERSION = '1.12.0';
+  const VERSION = '1.13.0';
 
   // ── utilidades ──
   const esc = (t) => String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -386,17 +386,23 @@
       if (!tentativas.length) lastDebug += ' · ' + diag(form);
       throw new Error(alertOf(criado.html) ? 'o SEI recusou: ' + alertOf(criado.html) : 'o SEI não confirmou a criação da Portaria');
     }
-    const out = { docId, numero: '', titulo: '', url: '', aviso: '', nota: '' };
+    const out = { docId, numero: '', titulo: '', url: '', aviso: '', nota: '', diag: '' };
+    let ed = null;
     try {
-      let ed = criado;
+      ed = criado;
       if (!/name="txaEditor_/.test(ed.html) && !/INFRA_EDITOR_CONFIG/.test(ed.html)) {
         const link = (ed.html.match(/controlador\.php\?acao=editor_montar&[^"'\s\\<>]*/) || [])[0];
         if (!link) throw new Error('não achei o editor da Portaria');
         ed = await request(new URL(decode(link), criado.url).href);
       }
-      if (/INFRA_EDITOR_CONFIG/.test(ed.html)) throw new Error('este SEI usa o editor novo (CKEditor 5), que o script ainda não grava direto');
+      // SEI 5 (editor novo): guarda uma foto da estrutura da tela (sem dados pessoais) para adaptar o script; e, se a tela ainda
+      // trouxer o mesmo formulário, tenta gravar do mesmo jeito (a releitura confere)
+      if (/INFRA_EDITOR_CONFIG/.test(ed.html)) {
+        out.diag = snapshotEditor(ed);
+        if (!/name="txaEditor_/.test(ed.html)) throw new Error('este SEI usa o editor novo (SEI 5), que o script ainda não grava direto');
+      }
       if (!(await writeBody(ed, bodyHtml))) out.nota = 'o SEI aceitou o texto, mas não consegui conferir a releitura: abra a Portaria e confirme';
-    } catch (e) { out.aviso = errText(e); }
+    } catch (e) { out.aviso = errText(e); if (ed && !out.diag) { try { out.diag = snapshotEditor(ed); } catch { /* sem foto */ } } }
     try {
       const nova = await readTree(item);
       const lista = treeDocs(nova.arvore, nova.arvoreUrl);
@@ -404,6 +410,44 @@
       if (doc) { out.docId = doc.id; out.url = doc.href; out.titulo = doc.title; out.numero = (/\((\d{4,})\)\s*$/.exec(doc.title) || [])[1] || ''; }
     } catch { /* a Portaria já existe; o número é só informação */ }
     return out;
+  }
+
+  // Foto da tela do editor, SEM dados pessoais: só a estrutura (formulários, nomes dos campos, scripts e a configuração do editor),
+  // com hashes, números de processo/documento e textos longos trocados por marcas. Serve para adaptar o script a uma versão nova do SEI.
+  function snapshotEditor(ed) {
+    const lim = (s, n) => (s.length > n ? s.slice(0, n) + '…' : s);
+    const san = (s) => String(s || '')
+      .replace(/infra_hash=[0-9a-f]{16,}/gi, 'infra_hash=#')
+      .replace(/\b(id_[a-z_]+)=\d+/gi, '$1=N')
+      .replace(/\b\d{2}\.\d+\.\d{6,}-\d\b/g, 'PROCESSO')
+      .replace(/\b\d{6,}\b/g, 'N')
+      .replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, 'EMAIL')
+      .replace(/"[^"\n]{120,}"/g, '"…(texto longo)"')
+      .replace(/'[^'\n]{120,}'/g, "'…(texto longo)'");
+    const out = ['DIAGNÓSTICO DO EDITOR (sem dados pessoais)'];
+    try {
+      const doc = new DOMParser().parseFromString(ed.html, 'text/html');
+      const acao = (String(ed.url || '').match(/acao=([^&]*)/) || [])[1] || '?';
+      out.push('página: acao=' + acao + ' · HTML ' + Math.round(ed.html.length / 1024) + ' KB');
+      for (const f of doc.querySelectorAll('form')) {
+        const campos = [...f.querySelectorAll('input,select,textarea')].filter(e => e.name || e.id)
+          .map(e => (e.name || e.id) + ':' + (e.type || e.tagName.toLowerCase()) + (e.tagName === 'TEXTAREA' || e.type === 'hidden' ? '(' + (e.value || e.textContent || '').length + ')' : '')).join(', ');
+        out.push('form#' + (f.id || '?') + ' ' + (f.method || 'get') + ' ' + san(f.getAttribute('action') || '') + ' → ' + lim(campos, 700));
+      }
+      const ext = [...doc.querySelectorAll('script[src]')].map(s => san(s.getAttribute('src').split('?')[0]).split('/').slice(-3).join('/'));
+      out.push('scripts externos: ' + lim(ext.join(', '), 900));
+      const marcas = ['INFRA_EDITOR_CONFIG', 'CKEDITOR', 'ClassicEditor', 'DecoupledEditor', 'InlineEditor', 'ckeditor5', 'ck-editor', 'ck-content', 'editor_salvar', 'editor_montar', 'acao_ajax', 'XMLHttpRequest', 'fetch(', '$.ajax', 'contenteditable']
+        .filter(m => ed.html.indexOf(m) >= 0);
+      out.push('presentes na página: ' + (marcas.join(', ') || '(nenhuma)'));
+      const acoes = [...new Set((ed.html.match(/acao(?:_ajax)?=[a-z_]+/g) || []))].slice(0, 30);
+      out.push('ações citadas: ' + acoes.join(', '));
+      const i = ed.html.indexOf('INFRA_EDITOR_CONFIG');
+      if (i >= 0) out.push('INFRA_EDITOR_CONFIG: ' + lim(san(ed.html.slice(i, i + 4000)).replace(/\s+/g, ' '), 2600));
+      const j = ed.html.indexOf('CKEDITOR.replace');
+      if (j >= 0) out.push('CKEDITOR.replace: ' + lim(san(ed.html.slice(j, j + 600)).replace(/\s+/g, ' '), 500));
+      out.push('elementos: ' + ['.ck-editor', '.ck-content', '[contenteditable]', 'iframe', 'textarea[name^="txaEditor_"]', '#frmEditor'].map(s => s + '=' + doc.querySelectorAll(s).length).join(' · '));
+    } catch (e) { out.push('erro ao montar o diagnóstico: ' + (e && e.message)); }
+    return out.join('\n');
   }
 
   // Grava o corpo no editor CKEditor 4. Devolve false se o texto foi aceito mas a releitura não bateu.
@@ -639,7 +683,7 @@
         const num = (/(\d+\/\d{4})/.exec(result.titulo || '') || [])[1] || '';
         box.innerHTML = head('Portaria' + (num ? ' ' + esc(num) : '') + (result.numero ? ' (' + esc(result.numero) + ')' : '') + ' criada', 'Processo ' + proc + ' · ainda sem assinatura') +
           '<div style="margin:14px 0;font-size:13px;line-height:1.55;color:#475569;">Próximo passo no SEI: abrir a Portaria, conferir o texto e assinar. Se foi engano, exclua agora, enquanto não foi assinada.</div>' +
-          (result.aviso ? '<div class="gp-er">O texto não foi gravado: ' + esc(result.aviso) + '. A Portaria existe: abra e cole o texto no editor (use "Copiar texto" no gerador).</div>' : (result.nota ? '<div class="gp-av">' + esc(result.nota) + '</div>' : '')) +
+          (result.aviso ? '<div class="gp-er">O texto não foi gravado: ' + esc(result.aviso) + '. A Portaria existe: abra e cole o texto no editor (use "Copiar texto" no gerador).</div>' + (result.diag ? '<details style="margin-top:8px;font-size:11.5px;color:#64748b;"><summary>Diagnóstico do editor (sem dados pessoais): copie e envie a quem mantém o script</summary><textarea readonly style="width:100%;height:140px;font:11px monospace;" onclick="this.select()">' + esc(result.diag) + '</textarea></details>' : '') : (result.nota ? '<div class="gp-av">' + esc(result.nota) + '</div>' : '')) +
           '<div class="gp-ac"><button type="button" data-a="del" style="border-color:#fecaca;color:#b91c1c;">Excluir esta Portaria</button><button type="button" data-a="abrir">Abrir a Portaria</button><button type="button" class="pri" data-a="x">Fechar</button></div>';
       } else if (a === 'abrir' && result && result.url) window.open(result.url, '_blank', 'noopener');
       else if (a === 'del' && result && !busy) {
