@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Portarias SEI (GEMOP)
 // @namespace    https://github.com/thomazalcantara2-cmd/GEMOP
-// @version      1.14.0
+// @version      1.14.1
 // @description  Lê o processo no SEI, monta a portaria com as regras do gerador de Portarias (GEMOP) e cria o documento "Portaria" no processo, sem assinatura.
 // @author       SEGEP · Prefeitura do Jaboatão dos Guararapes
 // @match        *://*/sei/*
@@ -32,7 +32,7 @@
   const rootDoc = TOP.document;
   const UI = 'data-gemop-ui';                         // tudo o que criamos na página leva este atributo
   const TIMEOUT_MS = 300000;
-  const VERSION = '1.14.0';
+  const VERSION = '1.14.1';
 
   // ── utilidades ──
   const esc = (t) => String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -435,9 +435,10 @@
   }
   const sanDiag = (s) => String(s || '').replace(/infra_hash=[0-9a-f]{16,}/gi, 'infra_hash=#').replace(/\b(id_[a-z_]+)=\d+/gi, '$1=N').replace(/\b\d{2}\.\d+\.\d{6,}-\d\b/g, 'PROCESSO').replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, 'EMAIL');
 
-  // Grava o corpo no editor novo: um POST para sei.urlSalvar com o texto de cada seção (a principal com o nosso texto).
-  // Os nomes exatos dos campos extras ainda são suposição: a resposta do SEI vai para `log` (diagnóstico) e a releitura confere.
-  // Devolve true se a releitura achou o texto, false se não deu para conferir; lança se o SEI recusou.
+  // Grava o corpo no editor novo (SEI 5): um POST para sei.urlSalvar com as seções do documento (a principal com o nosso texto).
+  // O formato exato do pedido ainda é descoberto: o SEI responde com a mensagem de erro, que vai para `log` (diagnóstico), e a
+  // tentativa seguinte muda o nome do campo / o formato até o SEI parar de dizer que as seções não foram informadas.
+  // A releitura confere. Devolve true se achou o texto, false se não deu para conferir; lança se o SEI recusou.
   async function gravarTextoNovo(ed, bodyHtml, log) {
     const cfg = configEditorNovo(ed.html);
     if (!cfg || !cfg.initialData || !cfg.rootsAttributes || !cfg.sei || !cfg.sei.urlSalvar) throw new Error('não reconheci a configuração do editor novo');
@@ -452,18 +453,32 @@
     corpo.html = corpo.html.replace(/<(p|div)\b[^>]*>(?:(?!<\/\1>)[\s\S])*?Digite aqui o conte[úu]do[\s\S]*?<\/\1>/gi, '');
     const visivel = corpo.html.replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').replace(/Digite aqui o conte[úu]do[^.]*\.*/i, '').trim();
     const meu = bodyHtml;
+    const ent = (h) => Array.from(String(h)).map(ch => ch.codePointAt(0) > 255 ? '&#' + ch.codePointAt(0) + ';' : ch).join('');
+    const mapa = {};
+    secoes.forEach(s => { mapa[s.nome] = ent(s === corpo ? (visivel ? corpo.html : '') + meu : s.html); });
+    const jsonAscii = (o) => JSON.stringify(o).replace(/[\u0080-￿]/g, c => '\\u' + c.charCodeAt(0).toString(16).padStart(4, '0'));
     const versao = String(cfg.sei.versao == null ? 1 : cfg.sei.versao), idDoc = String((cfg.infra && cfg.infra.idDocumento) || ''), idProc = String(cfg.sei.idProcedimento || '');
-    const pares = secoes.map(s => [s.nome, s === corpo ? (visivel ? corpo.html : '') + meu : s.html])
-      .concat([['hdnVersao', versao], ['versao', versao], ['idDocumento', idDoc], ['hdnIdDocumento', idDoc], ['idProcedimento', idProc], ['hdnIdProcedimento', idProc]]);
+    const comuns = [['hdnVersao', versao], ['versao', versao], ['idDocumento', idDoc], ['idProcedimento', idProc]];
     const url = new URL(String(cfg.sei.urlSalvar).replace(/&amp;/g, '&'), ed.url).href;
-    let resp, txt;
-    try {
-      resp = await fetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=iso-8859-1' }, body: body(pares, secoes.map(s => s.nome)), signal: AbortSignal.timeout(TIMEOUT_MS) });
-      txt = new TextDecoder('iso-8859-1').decode(await resp.arrayBuffer());
-    } catch (e) { log && log.push('tentativa de gravação: falhou antes da resposta (' + errText(e) + ')'); throw new Error('o SEI não respondeu ao salvar no editor novo'); }
-    let json = null; try { json = JSON.parse(txt); } catch { /* resposta não é JSON */ }
-    log && log.push('tentativa de gravação: HTTP ' + resp.status + ' · campos enviados: ' + pares.map(([k, v]) => k + '(' + String(v).length + ')').join(', ') + ' · resposta: ' + sanDiag(compact(txt)).slice(0, 500));
-    if (!resp.ok || (json && json.erro)) throw new Error('o SEI recusou o texto no editor novo: ' + ((json && json.erro) ? sanDiag(String(json.erro)).slice(0, 200) : 'HTTP ' + resp.status));
+    // formatos a tentar, do mais provável ao menos
+    const tentativas = [];
+    ['secoes', 'secoesConteudo', 'secoesConteudoJSON', 'conteudo'].forEach(n => tentativas.push({ rotulo: 'form ' + n, tipo: 'form', corpo: () => body(comuns.concat([[n, jsonAscii(mapa)]]), [n]) }));
+    ['secoes', 'secoesConteudo', 'secoesConteudoJSON', 'conteudo'].forEach(n => tentativas.push({ rotulo: 'json ' + n, tipo: 'json', corpo: () => jsonAscii(Object.assign({ versao, idDocumento: idDoc, idProcedimento: idProc }, { [n]: mapa })) }));
+    let achou = false, ultimoErro = '';
+    for (const t of tentativas) {
+      let resp, txt;
+      try {
+        resp = await fetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': t.tipo === 'json' ? 'application/json; charset=utf-8' : 'application/x-www-form-urlencoded; charset=iso-8859-1' }, body: t.corpo(), signal: AbortSignal.timeout(TIMEOUT_MS) });
+        txt = new TextDecoder('iso-8859-1').decode(await resp.arrayBuffer());
+      } catch (e) { log && log.push('tentativa [' + t.rotulo + ']: falhou antes da resposta (' + errText(e) + ')'); throw new Error('o SEI não respondeu ao salvar no editor novo'); }
+      let json = null; try { json = JSON.parse(txt); } catch { /* resposta não é JSON */ }
+      const erro = json && json.erro ? String(json.erro) : '';
+      log && log.push('tentativa [' + t.rotulo + ']: HTTP ' + resp.status + ' · resposta: ' + sanDiag(compact(erro ? '{"erro":"' + erro + '"}' : txt)).slice(0, 300));
+      if (resp.ok && !erro) { achou = true; break; }
+      ultimoErro = erro || 'HTTP ' + resp.status;
+      if (!/se[cç][õo]es do documento n[ãa]o foram informadas/i.test(erro)) break;   // outro erro: o formato do campo está certo, falta outra coisa
+    }
+    if (!achou) throw new Error('o SEI recusou o texto no editor novo: ' + sanDiag(ultimoErro).slice(0, 200));
     // Prova: relê o editor e confere que o texto está lá
     try {
       const conf = await request(ed.url);
@@ -471,9 +486,9 @@
       const lido = String((cfg2 && cfg2.initialData && cfg2.initialData[corpo.nome]) || '');
       const soTexto = (h) => fold(new DOMParser().parseFromString('<body>' + h + '</body>', 'text/html').body.textContent).replace(/[^a-z0-9]/g, '');
       const trecho = soTexto(meu).slice(0, 20);
-      const achou = trecho.length < 8 || soTexto(lido).includes(trecho);
-      log && log.push('releitura: ' + (achou ? 'o texto está no documento' : 'o texto NÃO apareceu na releitura'));
-      return achou;
+      const ok = trecho.length < 8 || soTexto(lido).includes(trecho);
+      log && log.push('releitura: ' + (ok ? 'o texto está no documento' : 'o texto NÃO apareceu na releitura'));
+      return ok;
     } catch { log && log.push('releitura: não deu para conferir'); return false; }
   }
 
@@ -556,8 +571,9 @@
           if (js.length > 6e6 || !/editor_salvar|INFRAEDITOR|Salvar/.test(js)) continue;
           lidos++;
           out.push('arquivo ' + san(u.split('?')[0]).split('/').slice(-2).join('/') + ' (' + Math.round(js.length / 1024) + ' KB):');
-          for (const chave of ['editor_salvar', 'acao=editor', 'salvarDocumento', 'FormData', 'fetch(']) {
-            trechos(js, chave, 260, 520, 2).forEach((x, n) => out.push('  contexto "' + chave + '" #' + (n + 1) + ': ' + x));
+          // onde o editor monta o pedido de salvar: os trechos em volta de urlSalvar e das seções
+          for (const [chave, antes, depois, max] of [['sei.urlSalvar', 1800, 2400, 2], ['urlSalvar', 500, 900, 3], ['secoes', 300, 600, 3], ['Secoes', 300, 600, 3], ['versao', 200, 300, 2]]) {
+            trechos(js, chave, antes, depois, max).forEach((x, n) => out.push('  contexto "' + chave + '" #' + (n + 1) + ': ' + x));
           }
         } catch { /* arquivo não lido */ }
       }
