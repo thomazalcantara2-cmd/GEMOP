@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Portarias SEI (GEMOP)
 // @namespace    https://github.com/thomazalcantara2-cmd/GEMOP
-// @version      1.13.1
+// @version      1.14.0
 // @description  Lê o processo no SEI, monta a portaria com as regras do gerador de Portarias (GEMOP) e cria o documento "Portaria" no processo, sem assinatura.
 // @author       SEGEP · Prefeitura do Jaboatão dos Guararapes
 // @match        *://*/sei/*
@@ -32,7 +32,7 @@
   const rootDoc = TOP.document;
   const UI = 'data-gemop-ui';                         // tudo o que criamos na página leva este atributo
   const TIMEOUT_MS = 300000;
-  const VERSION = '1.13.1';
+  const VERSION = '1.14.0';
 
   // ── utilidades ──
   const esc = (t) => String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -398,10 +398,15 @@
       // SEI 5 (editor novo): guarda uma foto da estrutura da tela (sem dados pessoais) para adaptar o script; e, se a tela ainda
       // trouxer o mesmo formulário, tenta gravar do mesmo jeito (a releitura confere)
       if (/INFRA_EDITOR_CONFIG/.test(ed.html)) {
-        out.diag = await snapshotEditor(ed);
-        if (!/name="txaEditor_/.test(ed.html)) throw new Error('este SEI usa o editor novo (SEI 5), que o script ainda não grava direto');
-      }
-      if (!(await writeBody(ed, bodyHtml))) out.nota = 'o SEI aceitou o texto, mas não consegui conferir a releitura: abra a Portaria e confirme';
+        const log = [];
+        try {
+          if (!(await gravarTextoNovo(ed, bodyHtml, log))) out.nota = 'o SEI aceitou o texto no editor novo, mas não consegui conferir a releitura: abra a Portaria e confirme';
+          out.diag = log.join('\n');   // com sucesso ou não, o que o SEI respondeu fica no diagnóstico
+        } catch (e) {
+          out.diag = (await snapshotEditor(ed)) + '\n' + log.join('\n');
+          throw e;
+        }
+      } else if (!(await writeBody(ed, bodyHtml))) out.nota = 'o SEI aceitou o texto, mas não consegui conferir a releitura: abra a Portaria e confirme';
     } catch (e) { out.aviso = errText(e); if (ed && !out.diag) { try { out.diag = await snapshotEditor(ed); } catch { /* sem foto */ } } }
     try {
       const nova = await readTree(item);
@@ -410,6 +415,66 @@
       if (doc) { out.docId = doc.id; out.url = doc.href; out.titulo = doc.title; out.numero = (/\((\d{4,})\)\s*$/.exec(doc.title) || [])[1] || ''; }
     } catch { /* a Portaria já existe; o número é só informação */ }
     return out;
+  }
+
+  // ── Editor novo (SEI 5): a tela traz tudo em INFRA_EDITOR_CONFIG (initialData por seção, rootsAttributes, sei.urlSalvar) ──
+  function configEditorNovo(html) {
+    const k = html.indexOf('INFRA_EDITOR_CONFIG');
+    if (k < 0) return null;
+    const ini = html.indexOf('{', k);
+    let d = 0, str = false, esc = false, fim = -1;
+    for (let i = ini; i >= 0 && i < html.length; i++) {
+      const c = html[i];
+      if (str) { if (esc) esc = false; else if (c === '\\') esc = true; else if (c === '"') str = false; }
+      else if (c === '"') str = true;
+      else if (c === '{') d++;
+      else if (c === '}') { d--; if (!d) { fim = i; break; } }
+    }
+    if (fim < 0) return null;
+    try { return JSON.parse(html.slice(ini, fim + 1)); } catch { return null; }
+  }
+  const sanDiag = (s) => String(s || '').replace(/infra_hash=[0-9a-f]{16,}/gi, 'infra_hash=#').replace(/\b(id_[a-z_]+)=\d+/gi, '$1=N').replace(/\b\d{2}\.\d+\.\d{6,}-\d\b/g, 'PROCESSO').replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, 'EMAIL');
+
+  // Grava o corpo no editor novo: um POST para sei.urlSalvar com o texto de cada seção (a principal com o nosso texto).
+  // Os nomes exatos dos campos extras ainda são suposição: a resposta do SEI vai para `log` (diagnóstico) e a releitura confere.
+  // Devolve true se a releitura achou o texto, false se não deu para conferir; lança se o SEI recusou.
+  async function gravarTextoNovo(ed, bodyHtml, log) {
+    const cfg = configEditorNovo(ed.html);
+    if (!cfg || !cfg.initialData || !cfg.rootsAttributes || !cfg.sei || !cfg.sei.urlSalvar) throw new Error('não reconheci a configuração do editor novo');
+    const secoes = Object.keys(cfg.rootsAttributes).map(nome => {
+      const a = cfg.rootsAttributes[nome] || {};
+      return { nome, ro: !!a.somenteLeitura, principal: !!a.principal, titulo: a.label || nome, html: String(cfg.initialData[nome] || '') };
+    });
+    const editaveis = secoes.filter(s => !s.ro);
+    const corpo = editaveis.find(s => s.principal) || (editaveis.length === 1 ? editaveis[0] : null);
+    if (!corpo) throw new Error(editaveis.length ? 'o modelo tem ' + editaveis.length + ' seções editáveis e não sei qual é o corpo' : 'o editor não tem uma seção editável');
+    // texto de ajuda do modelo ("Digite aqui o conteúdo…") sai; texto já escrito no modelo fica e o nosso vai ao final
+    corpo.html = corpo.html.replace(/<(p|div)\b[^>]*>(?:(?!<\/\1>)[\s\S])*?Digite aqui o conte[úu]do[\s\S]*?<\/\1>/gi, '');
+    const visivel = corpo.html.replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').replace(/Digite aqui o conte[úu]do[^.]*\.*/i, '').trim();
+    const meu = bodyHtml;
+    const versao = String(cfg.sei.versao == null ? 1 : cfg.sei.versao), idDoc = String((cfg.infra && cfg.infra.idDocumento) || ''), idProc = String(cfg.sei.idProcedimento || '');
+    const pares = secoes.map(s => [s.nome, s === corpo ? (visivel ? corpo.html : '') + meu : s.html])
+      .concat([['hdnVersao', versao], ['versao', versao], ['idDocumento', idDoc], ['hdnIdDocumento', idDoc], ['idProcedimento', idProc], ['hdnIdProcedimento', idProc]]);
+    const url = new URL(String(cfg.sei.urlSalvar).replace(/&amp;/g, '&'), ed.url).href;
+    let resp, txt;
+    try {
+      resp = await fetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/x-www-form-urlencoded; charset=iso-8859-1' }, body: body(pares, secoes.map(s => s.nome)), signal: AbortSignal.timeout(TIMEOUT_MS) });
+      txt = new TextDecoder('iso-8859-1').decode(await resp.arrayBuffer());
+    } catch (e) { log && log.push('tentativa de gravação: falhou antes da resposta (' + errText(e) + ')'); throw new Error('o SEI não respondeu ao salvar no editor novo'); }
+    let json = null; try { json = JSON.parse(txt); } catch { /* resposta não é JSON */ }
+    log && log.push('tentativa de gravação: HTTP ' + resp.status + ' · campos enviados: ' + pares.map(([k, v]) => k + '(' + String(v).length + ')').join(', ') + ' · resposta: ' + sanDiag(compact(txt)).slice(0, 500));
+    if (!resp.ok || (json && json.erro)) throw new Error('o SEI recusou o texto no editor novo: ' + ((json && json.erro) ? sanDiag(String(json.erro)).slice(0, 200) : 'HTTP ' + resp.status));
+    // Prova: relê o editor e confere que o texto está lá
+    try {
+      const conf = await request(ed.url);
+      const cfg2 = configEditorNovo(conf.html);
+      const lido = String((cfg2 && cfg2.initialData && cfg2.initialData[corpo.nome]) || '');
+      const soTexto = (h) => fold(new DOMParser().parseFromString('<body>' + h + '</body>', 'text/html').body.textContent).replace(/[^a-z0-9]/g, '');
+      const trecho = soTexto(meu).slice(0, 20);
+      const achou = trecho.length < 8 || soTexto(lido).includes(trecho);
+      log && log.push('releitura: ' + (achou ? 'o texto está no documento' : 'o texto NÃO apareceu na releitura'));
+      return achou;
+    } catch { log && log.push('releitura: não deu para conferir'); return false; }
   }
 
   // Foto da tela do editor, SEM dados pessoais: só a estrutura (formulários, nomes dos campos, scripts e a configuração do editor),
@@ -733,7 +798,7 @@
         const num = (/(\d+\/\d{4})/.exec(result.titulo || '') || [])[1] || '';
         box.innerHTML = head('Portaria' + (num ? ' ' + esc(num) : '') + (result.numero ? ' (' + esc(result.numero) + ')' : '') + ' criada', 'Processo ' + proc + ' · ainda sem assinatura') +
           '<div style="margin:14px 0;font-size:13px;line-height:1.55;color:#475569;">Próximo passo no SEI: abrir a Portaria, conferir o texto e assinar. Se foi engano, exclua agora, enquanto não foi assinada.</div>' +
-          (result.aviso ? '<div class="gp-er">O texto não foi gravado: ' + esc(result.aviso) + '. A Portaria existe: abra e cole o texto no editor (use "Copiar texto" no gerador).</div>' + (result.diag ? '<details style="margin-top:8px;font-size:11.5px;color:#64748b;"><summary>Diagnóstico do editor (sem dados pessoais): copie e envie a quem mantém o script</summary><textarea readonly style="width:100%;height:140px;font:11px monospace;" onclick="this.select()">' + esc(result.diag) + '</textarea></details>' : '') : (result.nota ? '<div class="gp-av">' + esc(result.nota) + '</div>' : '')) +
+          (result.aviso ? '<div class="gp-er">O texto não foi gravado: ' + esc(result.aviso) + '. A Portaria existe: abra e cole o texto no editor (use "Copiar texto" no gerador).</div>' + (result.diag ? '<details style="margin-top:8px;font-size:11.5px;color:#64748b;"><summary>Diagnóstico do editor (sem dados pessoais): copie e envie a quem mantém o script</summary><textarea readonly style="width:100%;height:140px;font:11px monospace;" onclick="this.select()">' + esc(result.diag) + '</textarea></details>' : '') : (result.nota ? '<div class="gp-av">' + esc(result.nota) + '</div>' + (result.diag ? '<details style="margin-top:8px;font-size:11.5px;color:#64748b;"><summary>Diagnóstico do editor (sem dados pessoais)</summary><textarea readonly style="width:100%;height:120px;font:11px monospace;" onclick="this.select()">' + esc(result.diag) + '</textarea></details>' : '') : '')) +
           '<div class="gp-ac"><button type="button" data-a="del" style="border-color:#fecaca;color:#b91c1c;">Excluir esta Portaria</button><button type="button" data-a="abrir">Abrir a Portaria</button><button type="button" class="pri" data-a="x">Fechar</button></div>';
       } else if (a === 'abrir' && result && result.url) window.open(result.url, '_blank', 'noopener');
       else if (a === 'del' && result && !busy) {
