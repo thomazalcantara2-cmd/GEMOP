@@ -1,7 +1,7 @@
 // ==UserScript==
 // @name         Portarias SEI (GEMOP)
 // @namespace    https://github.com/thomazalcantara2-cmd/GEMOP
-// @version      1.14.3
+// @version      1.15.0
 // @description  Lê o processo no SEI, monta a portaria com as regras do gerador de Portarias (GEMOP) e cria o documento "Portaria" no processo, sem assinatura.
 // @author       SEGEP · Prefeitura do Jaboatão dos Guararapes
 // @match        *://*/sei/*
@@ -32,7 +32,7 @@
   const rootDoc = TOP.document;
   const UI = 'data-gemop-ui';                         // tudo o que criamos na página leva este atributo
   const TIMEOUT_MS = 300000;
-  const VERSION = '1.14.3';
+  const VERSION = '1.15.0';
 
   // ── utilidades ──
   const esc = (t) => String(t == null ? '' : t).replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;').replace(/"/g, '&quot;');
@@ -435,13 +435,110 @@
   }
   const sanDiag = (s) => String(s || '').replace(/infra_hash=[0-9a-f]{16,}/gi, 'infra_hash=#').replace(/\b(id_[a-z_]+)=\d+/gi, '$1=N').replace(/\b\d{2}\.\d+\.\d{6,}-\d\b/g, 'PROCESSO').replace(/[\w.+-]+@[\w-]+\.[\w.-]+/g, 'EMAIL');
 
-  // Grava o corpo no editor novo (SEI 5): um POST para sei.urlSalvar com as seções do documento (a principal com o nosso texto).
-  // O formato exato do pedido ainda é descoberto: o SEI responde com a mensagem de erro, que vai para `log` (diagnóstico), e a
-  // tentativa seguinte muda o nome do campo / o formato até o SEI parar de dizer que as seções não foram informadas.
-  // A releitura confere. Devolve true se achou o texto, false se não deu para conferir; lança se o SEI recusou.
+  // ── Editor novo (SEI 5): quem sabe montar o pedido de salvar é o próprio editor. ──
+  // Esta função roda DENTRO da página do editor (mundo da página, não o do Tampermonkey): acha o editor (CKEditor 5), troca o texto da
+  // seção principal e chama o salvar do próprio SEI (SEI.Sei._salvarConteudo). Registra o que o editor enviou (só a estrutura) e a resposta.
+  // Precisa ser autossuficiente (não pode usar nada de fora dela). O resultado volta por um atributo do <html>.
+  function pageWorldSalvarEditor5(data) {
+    var set = function (v) { document.documentElement.setAttribute(data.attr, JSON.stringify(v)); };
+    var log = [], tries = 0;
+    var L = function (m) { log.push(String(m)); };
+    var cru = function (e) { return String((e && e.message) || e); };
+    document.documentElement.setAttribute(data.attr, 'esperando');
+    var achar = function (o, d, seen) {
+      if (!o || typeof o !== 'object' || d > 3 || seen.indexOf(o) >= 0) return null;
+      seen.push(o);
+      if (o.model && o.data && o.editing && typeof o.execute === 'function') return o;
+      var ks = []; try { ks = Object.getOwnPropertyNames(o); } catch (e) { return null; }
+      for (var i = 0; i < ks.length; i++) { var v; try { v = o[ks[i]]; } catch (e) { continue; } var r = achar(v, d + 1, seen); if (r) return r; }
+      return null;
+    };
+    var timer = setInterval(function () {
+      tries++;
+      try {
+        var ie = window.infraEditor, ed = ie ? achar(ie, 0, []) : null;
+        if (!ed || (ed.state && ed.state !== 'ready')) {
+          if (tries > 140) { clearInterval(timer); set({ estado: 'erro', msg: 'o editor não ficou pronto em 70 s', log: log.concat(['infraEditor: ' + (ie ? Object.getOwnPropertyNames(ie).slice(0, 40).join(',') : 'ausente')]) }); }
+          return;
+        }
+        clearInterval(timer);
+        var capturado = { corpo: null, resposta: null, status: null };
+        var alertas = [];
+        window.alert = function (m) { alertas.push(String(m).slice(0, 200)); };
+        window.confirm = function (m) { alertas.push('confirm: ' + String(m).slice(0, 200)); return true; };
+        var f0 = window.fetch;
+        window.fetch = function (u, o) {
+          var ehSalvar = o && o.method === 'POST' && typeof o.body === 'string' && /secoesConteudo/.test(o.body);
+          if (ehSalvar) capturado.corpo = o.body;
+          return f0.apply(this, arguments).then(function (r) {
+            if (ehSalvar) { capturado.status = r.status; try { r.clone().text().then(function (t) { capturado.resposta = t; }); } catch (e) { /* sem cópia */ } }
+            return r;
+          });
+        };
+        var fim = function (estado, msg) {
+          window.fetch = f0;
+          var esq = null;
+          try {   // só a estrutura do que o editor enviou: textos trocados por …
+            var j = JSON.parse(capturado.corpo || 'null');
+            if (j) esq = JSON.stringify(j, function (k, v) { return typeof v === 'string' && v.length > 60 ? v.replace(/>[^<]+</g, '>…<').slice(0, 300) : v; });
+          } catch (e) { esq = 'corpo não é JSON'; }
+          set({ estado: estado, msg: msg, log: log, alertas: alertas, enviado: esq, status: capturado.status, resposta: String(capturado.resposta || '').replace(/"trace":\[[^\]]*\]/, '"trace":[…]').slice(0, 500) });
+        };
+        try {
+          var raizes = ed.model.document.getRootNames ? ed.model.document.getRootNames() : [];
+          L('raízes do editor: ' + raizes.join(','));
+          var obj = {}; obj[data.root] = data.html;
+          ed.data.set(obj);
+          var sei = null;
+          try { sei = ed.plugins.get(window.SEI.Sei); } catch (e) { try { sei = ed.plugins.get('Sei'); } catch (e2) { L('plugin SEI.Sei: ' + cru(e)); } }
+          var cmds = []; try { cmds = Array.from(ed.commands.names()); } catch (e) { /* sem lista */ }
+          var chamada;
+          if (sei && typeof sei._salvarConteudo === 'function') { L('salvando por SEI.Sei._salvarConteudo'); chamada = sei._salvarConteudo(false); }
+          else if (ed.commands.get('salvar')) { L('salvando pelo comando salvar'); chamada = ed.execute('salvar'); }
+          else throw new Error('não achei como salvar; comandos: ' + cmds.slice(0, 60).join(','));
+          Promise.resolve(chamada).then(function (r) {
+            setTimeout(function () { fim('ok', 'resposta: ' + (r && typeof r === 'object' ? Object.keys(r).join(',') : String(r))); }, 400);
+          }, function (e) { setTimeout(function () { fim('erro', 'o editor recusou: ' + cru(e)); }, 400); });
+        } catch (e) { fim('erro', cru(e)); }
+      } catch (e) { clearInterval(timer); set({ estado: 'erro', msg: cru(e), log: log }); }
+    }, 500);
+  }
+
+  // Abre a tela do editor num quadro invisível (igual a abrir o documento), deixa o editor do SEI trocar o texto e salvar, e fecha.
+  // Devolve { estado, msg, log, alertas, enviado, status, resposta }; rejeita se o editor não respondeu.
+  function salvarPeloEditor(url, root, html) {
+    return new Promise((resolve, reject) => {
+      const f = document.createElement('iframe');
+      f.setAttribute('aria-hidden', 'true');
+      f.style.cssText = 'position:fixed;left:-10000px;top:0;width:1100px;height:800px;border:0;visibility:hidden;';
+      const attr = 'data-gemop-editor-' + Date.now();
+      let acabou = false, injetado = false, poll = null, limite = null;
+      const fim = (ok, v) => { if (acabou) return; acabou = true; clearInterval(poll); clearTimeout(limite); setTimeout(() => f.remove(), 2500); ok ? resolve(v) : reject(v); };
+      poll = setInterval(() => {
+        try {
+          const doc = f.contentDocument;
+          if (!doc || !doc.documentElement) return;
+          if (!injetado && doc.readyState === 'complete' && /acao=editor_montar/.test(String(f.contentWindow.location.href))) {
+            injetado = true;
+            const s = doc.createElement('script');
+            s.textContent = '(' + pageWorldSalvarEditor5.toString() + ')(' + JSON.stringify({ attr, root, html }) + ');';
+            doc.documentElement.appendChild(s);
+          }
+          const v = doc.documentElement.getAttribute(attr);
+          if (v && v !== 'esperando') { let j; try { j = JSON.parse(v); } catch { j = { estado: 'erro', msg: 'resposta ilegível do editor' }; } fim(true, j); }
+        } catch { /* o quadro ainda não está pronto */ }
+      }, 400);
+      limite = setTimeout(() => fim(false, new Error('o editor não respondeu em 100 s')), 100000);
+      f.src = url;
+      (document.body || document.documentElement).append(f);
+    });
+  }
+
+  // Grava o corpo no editor novo (SEI 5): troca o texto da seção principal pelo editor do próprio SEI e confere pela releitura.
+  // Devolve true se a releitura achou o texto, false se não deu para conferir; lança se o SEI/editor recusou.
   async function gravarTextoNovo(ed, bodyHtml, log) {
     const cfg = configEditorNovo(ed.html);
-    if (!cfg || !cfg.initialData || !cfg.rootsAttributes || !cfg.sei || !cfg.sei.urlSalvar) throw new Error('não reconheci a configuração do editor novo');
+    if (!cfg || !cfg.initialData || !cfg.rootsAttributes) throw new Error('não reconheci a configuração do editor novo');
     const secoes = Object.keys(cfg.rootsAttributes).map(nome => {
       const a = cfg.rootsAttributes[nome] || {};
       return { nome, ro: !!a.somenteLeitura, principal: !!a.principal, titulo: a.label || nome, html: String(cfg.initialData[nome] || '') };
@@ -453,46 +550,18 @@
     corpo.html = corpo.html.replace(/<(p|div)\b[^>]*>(?:(?!<\/\1>)[\s\S])*?Digite aqui o conte[úu]do[\s\S]*?<\/\1>/gi, '');
     const visivel = corpo.html.replace(/<[^>]*>/g, '').replace(/&nbsp;/g, ' ').replace(/Digite aqui o conte[úu]do[^.]*\.*/i, '').trim();
     const meu = bodyHtml;
-    // O editor do SEI 5 salva com um POST JSON ("Content-Type: application/json") no formato { secoesConteudo: [...], ignorarNovaVersao: 'N' }.
-    // O formato de cada seção ainda é descoberto: o SEI diz o que está errado ("Nome da seção de conteúdo inválido"…) e a tentativa seguinte muda.
-    // O SEI valida o HTML da seção (a primeira versão deu "HTML da seção de conteúdo inválido"): provavelmente exige XHTML bem formado,
-    // sem entidades com nome (&nbsp; &ccedil;…). Por isso, além do HTML como está, tenta uma versão reescrita como XHTML.
-    const xhtml = (h, semStyle) => {
-      const doc = new DOMParser().parseFromString('<body>' + h + '</body>', 'text/html');
-      if (semStyle) doc.body.querySelectorAll('[style]').forEach(e => e.removeAttribute('style'));
-      return new XMLSerializer().serializeToString(doc.body).replace(/^<body[^>]*\/>$/, '').replace(/^<body[^>]*>/, '').replace(/<\/body>$/, '').replace(/ xmlns="http:\/\/www\.w3\.org\/1999\/xhtml"/g, '');
-    };
-    const simples = (h) => {
-      const doc = new DOMParser().parseFromString('<body>' + h + '</body>', 'text/html');
-      return Array.from(doc.body.querySelectorAll('p,li,td,th,h1,h2,h3')).map(e => e.textContent.replace(/\s+/g, ' ').trim()).filter(Boolean)
-        .map(t => '<p>' + t.replace(/&/g, '&amp;').replace(/</g, '&lt;').replace(/>/g, '&gt;') + '</p>').join('');
-    };
-    const numerico = (h) => Array.from(String(h)).map(ch => ch.codePointAt(0) > 127 ? '&#' + ch.codePointAt(0) + ';' : ch).join('');
     const htmlNovo = (visivel ? corpo.html : '') + meu;
-    const itens = (soEditaveis, html) => secoes.filter(s => !soEditaveis || !s.ro).map(s => ({ nome: s.nome, conteudo: s === corpo ? html : xhtml(s.html) }));
-    const url = new URL(String(cfg.sei.urlSalvar).replace(/&amp;/g, '&'), ed.url).href;
-    const tentativas = [
-      { rotulo: 'só o corpo, XHTML', dados: { secoesConteudo: itens(true, xhtml(htmlNovo)), ignorarNovaVersao: 'N' } },
-      { rotulo: 'só o corpo, XHTML sem style', dados: { secoesConteudo: itens(true, xhtml(htmlNovo, true)), ignorarNovaVersao: 'N' } },
-      { rotulo: 'só o corpo, parágrafos simples', dados: { secoesConteudo: itens(true, simples(htmlNovo)), ignorarNovaVersao: 'N' } },
-      { rotulo: 'só o corpo, parágrafos simples com entidades numéricas', dados: { secoesConteudo: itens(true, numerico(simples(htmlNovo))), ignorarNovaVersao: 'N' } },
-      { rotulo: 'todas as seções, XHTML', dados: { secoesConteudo: itens(false, xhtml(htmlNovo)), ignorarNovaVersao: 'N' } },
-      { rotulo: 'só o corpo, XHTML, ignorando versão', dados: { secoesConteudo: itens(true, xhtml(htmlNovo)), ignorarNovaVersao: 'S' } }
-    ];
-    let achou = false, ultimoErro = '';
-    for (const t of tentativas) {
-      let resp, txt;
-      try {
-        resp = await fetch(url, { method: 'POST', credentials: 'same-origin', headers: { 'Content-Type': 'application/json' }, body: JSON.stringify(t.dados), signal: AbortSignal.timeout(TIMEOUT_MS) });
-        txt = new TextDecoder('utf-8').decode(await resp.arrayBuffer());
-      } catch (e) { log && log.push('tentativa [' + t.rotulo + ']: falhou antes da resposta (' + errText(e) + ')'); throw new Error('o SEI não respondeu ao salvar no editor novo'); }
-      let json = null; try { json = JSON.parse(txt); } catch { /* resposta não é JSON */ }
-      const erro = json && json.erro ? String(json.erro) : '';
-      log && log.push('tentativa [' + t.rotulo + ']: HTTP ' + resp.status + ' · resposta: ' + sanDiag(compact(json ? JSON.stringify(Object.assign({}, json, { trace: undefined })) : txt)).slice(0, 400));
-      if (resp.ok && !erro && !(json && json.confirmarNovaVersao)) { achou = true; break; }
-      ultimoErro = erro || 'HTTP ' + resp.status;
+    let r;
+    try { r = await salvarPeloEditor(ed.url, corpo.nome, htmlNovo); }
+    catch (e) { log && log.push('editor em quadro invisível: ' + errText(e)); throw new Error('não consegui usar o editor novo do SEI (' + errText(e) + ')'); }
+    if (log) {
+      log.push('editor do SEI: ' + r.estado + ' · ' + sanDiag(String(r.msg || '')).slice(0, 300));
+      (r.log || []).forEach(l => log.push('  ' + sanDiag(l).slice(0, 300)));
+      (r.alertas || []).forEach(a => log.push('  alerta do editor: ' + sanDiag(a)));
+      if (r.enviado) log.push('  o editor enviou (estrutura): ' + sanDiag(r.enviado).slice(0, 700));
+      if (r.status != null) log.push('  resposta do SEI: HTTP ' + r.status + ' ' + sanDiag(compact(r.resposta || '')).slice(0, 400));
     }
-    if (!achou) throw new Error('o SEI recusou o texto no editor novo: ' + sanDiag(ultimoErro).slice(0, 200));
+    if (r.estado !== 'ok') throw new Error('o editor novo do SEI recusou o texto: ' + sanDiag(String(r.msg || '')).slice(0, 200));
     // Prova: relê o editor e confere que o texto está lá
     try {
       const conf = await request(ed.url);
